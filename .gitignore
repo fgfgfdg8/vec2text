@@ -1,5 +1,7 @@
 __pycache__/
 
+.venv/
+
 slurm-*.out
 *cache/
 *.p
@@ -18,3 +20,8 @@ msmarco_msl128_hypotheses/
 saves/
 slurm-scripts/
 wandb/
+
+# local model weights / training artifacts (root-level only)
+/models/
+/output/
+/.hfd/

@@ -11,7 +11,9 @@ from vec2text.models.config import InversionConfig
 from vec2text.models.model_utils import (
     FREEZE_STRATEGIES,
     disable_dropout,
+    embedder_text_prefix,
     freeze_params,
+    infer_embedder_pooling,
     load_embedder_and_tokenizer,
     load_encoder_decoder,
     load_tokenizer,
@@ -88,6 +90,8 @@ class InversionModel(transformers.PreTrainedModel):
         else:
             if hasattr(embedder.config, "text_config"):
                 self.embedder_dim = embedder.config.text_config.hidden_size
+            elif getattr(embedder.config, "projection_dim", 0):
+                self.embedder_dim = embedder.config.projection_dim
             elif hasattr(embedder.config, "hidden_size"):
                 self.embedder_dim = embedder.config.hidden_size
             else:
@@ -98,6 +102,22 @@ class InversionModel(transformers.PreTrainedModel):
         self.embedder_no_grad = embedder_no_grad
         self.use_frozen_embeddings_as_input = use_frozen_embeddings_as_input
         self.bottleneck_dim = bottleneck_dim
+
+        # Pooling / normalization / input-prefix settings for the embedder.
+        self.embedder_pooling = infer_embedder_pooling(
+            name=config.embedder_model_name,
+            model=embedder,
+            pooling=getattr(config, "embedder_pooling", "auto") or "auto",
+        )
+        self.embedder_normalize = bool(getattr(config, "embedder_normalize", False))
+        self.embedder_text_prefix = getattr(
+            config, "embedder_prefix", None
+        ) or embedder_text_prefix(config.embedder_model_name)
+        print(
+            f"Embedder '{config.embedder_model_name}': dim={self.embedder_dim}, "
+            f"pooling={self.embedder_pooling}, normalize={self.embedder_normalize}, "
+            f"text_prefix={self.embedder_text_prefix!r}"
+        )
 
         self.embedding_transform = nn.Sequential(
             nn.Linear(self.embedder_dim, bottleneck_dim),
@@ -165,24 +185,60 @@ class InversionModel(transformers.PreTrainedModel):
     def embedder_device(self) -> torch.device:
         return next(self.embedder.parameters()).device
 
+    def _get_hidden_state(
+        self, outputs: transformers.modeling_outputs.BaseModelOutput
+    ) -> torch.Tensor:
+        if self.embeddings_from_layer_n is not None:
+            assert (
+                hasattr(outputs, "hidden_states") and outputs.hidden_states is not None
+            ), "output missing hidden states - did you remember to initialize the model with output_hidden_states=True?"
+            return outputs.hidden_states[self.embeddings_from_layer_n]
+        if getattr(outputs, "last_hidden_state", None) is not None:
+            return outputs.last_hidden_state
+        if getattr(outputs, "hidden_states", None) is not None:
+            return outputs.hidden_states[-1]
+        raise ValueError(
+            f"could not find token hidden states in embedder output of type {type(outputs)}"
+        )
+
     def _process_embedder_output(
         self,
         outputs: transformers.modeling_outputs.BaseModelOutput,
         attention_mask: torch.Tensor,
     ) -> torch.Tensor:
-        if hasattr(outputs, "pooler_output") and (outputs.pooler_output is not None):
-            return outputs.pooler_output
-        else:
-            if self.embeddings_from_layer_n is not None:
-                assert hasattr(
-                    outputs, "hidden_states"
-                ), "output missing hidden states - did you remember to initialize the model with output_hidden_states=True?"
-                hidden_state = outputs.hidden_states[self.embeddings_from_layer_n]
-                embeddings = mean_pool(hidden_state, attention_mask)
+        pooling = getattr(self, "embedder_pooling", "auto")
+        if pooling in {"auto", "pooler"}:
+            if getattr(outputs, "pooler_output", None) is not None:
+                embeddings = outputs.pooler_output
             else:
-                hidden_state = outputs.last_hidden_state
+                hidden_state = self._get_hidden_state(outputs)
+                embeddings = hidden_state[:, 0, :]
+        else:
+            hidden_state = self._get_hidden_state(outputs)
+            if pooling == "mean":
                 embeddings = mean_pool(hidden_state, attention_mask)
-            return embeddings
+            elif pooling == "cls":
+                embeddings = hidden_state[:, 0, :]
+            elif pooling == "last":
+                sequence_lengths = attention_mask.sum(dim=1) - 1
+                batch_size = hidden_state.shape[0]
+                embeddings = hidden_state[
+                    torch.arange(batch_size, device=hidden_state.device),
+                    sequence_lengths,
+                ]
+            else:
+                raise ValueError(f"unknown embedder_pooling {pooling}")
+
+        if getattr(self, "embedder_normalize", False):
+            embeddings = torch.nn.functional.normalize(embeddings, p=2, dim=-1)
+        return embeddings
+
+    def format_embedder_texts(self, texts):
+        """Apply the embedder's required passage prefix (e.g. E5's ``passage: ``)."""
+        prefix = getattr(self, "embedder_text_prefix", None)
+        if prefix:
+            return [f"{prefix}: {text}" for text in texts]
+        return list(texts)
 
     def call_embedding_model(
         self,

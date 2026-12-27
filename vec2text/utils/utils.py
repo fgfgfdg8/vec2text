@@ -138,6 +138,7 @@ def dataset_map_multi_worker(
     cache_path = os.environ.get(
         "VEC2TEXT_CACHE", os.path.expanduser("~/.cache/inversion")
     )
+    os.makedirs(cache_path, exist_ok=True)
     ds_shard_filepaths = [
         os.path.join(cache_path, f"{dataset._fingerprint}_subshard_{w}.cache")
         for w in range(0, world_size)

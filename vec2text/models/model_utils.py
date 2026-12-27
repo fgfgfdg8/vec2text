@@ -1,5 +1,6 @@
+import json
 import os
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import torch
 import torch.nn as nn
@@ -10,7 +11,13 @@ EMBEDDER_MODEL_NAMES = [
     "bert",
     "bert__random_init",
     "contriever",
+    "contriever-msmarco",
     "dpr",
+    "dpr-single",
+    "dpr-multi",
+    "e5-base-v2",
+    "ance",
+    "bge-m3",
     "gte_base",
     "gtr_base",
     "gtr_base__random_init",
@@ -33,6 +40,40 @@ EMBEDDER_MODEL_NAMES = [
     "gpt2-large",
     "gpt2-xl",
 ]
+
+# Short embedder codes -> Hugging Face repo ids. A local directory path can also
+# be passed directly as the embedder name; it takes precedence in the loader.
+EMBEDDER_HUB_IDS = {
+    "contriever": "facebook/contriever",
+    "contriever-msmarco": "facebook/contriever-msmarco",
+    "contriever_msmarco": "facebook/contriever-msmarco",
+    "dpr": "facebook/dpr-ctx_encoder-single-nq-base",
+    "dpr-single": "facebook/dpr-ctx_encoder-single-nq-base",
+    "dpr-multi": "facebook/dpr-ctx_encoder-multiset-base",
+    "e5-base-v2": "intfloat/e5-base-v2",
+    "e5-large-v2": "intfloat/e5-large-v2",
+    "ance": "sentence-transformers/msmarco-roberta-base-ance-firstp",
+    "ance_tele": "OpenMatch/ance-tele_nq_psg-encoder",
+    "bge-m3": "BAAI/bge-m3",
+    "bge_m3": "BAAI/bge-m3",
+    "gtr_base": "sentence-transformers/gtr-t5-base",
+    "gtr_large": "sentence-transformers/gtr-t5-large",
+    "gte_base": "thenlper/gte-base",
+    "paraphrase-distilroberta": "sentence-transformers/paraphrase-distilroberta-base-v1",
+}
+
+# Text prefixes the official embedders expect on corpus/passage inputs. Stored
+# without the trailing ": " (callers format as f"{prefix}: {text}").
+EMBEDDER_TEXT_PREFIXES = {
+    "nomic-ai/nomic-embed-text-v1": "search_document",
+    "nomic-ai/nomic-embed-text-v1.5": "search_document",
+    "e5-base-v2": "passage",
+    "intfloat/e5-base-v2": "passage",
+    "e5-large-v2": "passage",
+    "intfloat/e5-large-v2": "passage",
+}
+
+EMBEDDER_POOLING_STRATEGIES = ["auto", "mean", "cls", "pooler", "last"]
 
 
 FREEZE_STRATEGIES = ["decoder", "encoder_and_decoder", "encoder", "none"]
@@ -104,6 +145,107 @@ def stack_pool(
     return pooled_outputs
 
 
+def embedder_text_prefix(name: Optional[str]) -> Optional[str]:
+    """Return the passage prefix expected by an embedder (e.g. 'passage' for E5)."""
+    if not name:
+        return None
+    lowered = name.lower().rstrip("/")
+    base = os.path.basename(lowered)
+    for key, prefix in EMBEDDER_TEXT_PREFIXES.items():
+        if lowered == key or lowered.endswith("/" + key) or base == os.path.basename(key):
+            return prefix
+    if "nomic-embed-text" in lowered:
+        return "search_document"
+    if base in {"e5-base-v2", "e5-base", "e5-large-v2", "e5-large"}:
+        return "passage"
+    return None
+
+
+def _is_dpr_config(config) -> bool:
+    if config is None:
+        return False
+    model_type = (getattr(config, "model_type", "") or "").lower()
+    archs = getattr(config, "architectures", None) or []
+    return "dpr" in model_type or any("dpr" in (a or "").lower() for a in archs)
+
+
+def _is_dpr_model(model: nn.Module) -> bool:
+    if _is_dpr_config(getattr(model, "config", None)):
+        return True
+    dpr_cls = getattr(transformers, "DPRContextEncoder", None)
+    if dpr_cls is not None and isinstance(model, dpr_cls):
+        return True
+    question_cls = getattr(transformers, "DPRQuestionEncoder", None)
+    return question_cls is not None and isinstance(model, question_cls)
+
+
+def _read_local_pooling_config(path: str) -> Optional[str]:
+    """Read sentence-transformers' 1_Pooling/config.json from a local model dir."""
+    if not path or not os.path.isdir(path):
+        return None
+    pooling_cfg = os.path.join(path, "1_Pooling", "config.json")
+    if not os.path.isfile(pooling_cfg):
+        return None
+    try:
+        with open(pooling_cfg, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return None
+    if cfg.get("pooling_mode_cls_token"):
+        return "cls"
+    if cfg.get("pooling_mode_mean_tokens"):
+        return "mean"
+    return None
+
+
+def infer_embedder_pooling(name: str, model: nn.Module, pooling: str = "auto") -> str:
+    """Decide how to turn an embedder's token states into a sentence embedding.
+
+    ``auto`` reproduces the canonical pooling for the embedders supported here:
+    Contriever / E5 -> mean pooling, ANCE / BGE-M3 -> CLS, DPR -> ``pooler_output``
+    (which is the CLS/projected state of the DPR context encoder).
+    """
+    if pooling and pooling != "auto":
+        if pooling not in EMBEDDER_POOLING_STRATEGIES:
+            raise ValueError(
+                f"unknown embedder_pooling {pooling}; expected one of {EMBEDDER_POOLING_STRATEGIES}"
+            )
+        return pooling
+
+    if _is_dpr_model(model):
+        return "pooler"
+
+    candidates = [
+        name or "",
+        getattr(getattr(model, "config", None), "_name_or_path", "") or "",
+    ]
+    for candidate in candidates:
+        local_pool = _read_local_pooling_config(candidate)
+        if local_pool is not None:
+            return local_pool
+
+    label = " ".join(candidates).lower()
+    base = os.path.basename((name or "").rstrip("/")).lower()
+    if (
+        "contriever" in label
+        or base in {"e5-base-v2", "e5-base", "e5-large-v2", "e5-large"}
+        or "e5-base" in base
+        or "e5-large" in base
+    ):
+        return "mean"
+    if "ance" in label:
+        return "cls"
+    if "bge" in label:
+        return "cls"
+    if "gtr" in label:
+        return "mean"
+    # Default: preserve historical vec2text behavior for BERT-like encoders
+    # (use the pooler head if present, otherwise mean pooling).
+    if hasattr(model, "pooler"):
+        return "pooler"
+    return "mean"
+
+
 def load_embedder_and_tokenizer(name: str, torch_dtype: str, **kwargs):
     # TODO make abstract/argparse for it etc.
     # name = "gpt2" #### <--- TEMP. For debugging. Delete!
@@ -112,25 +254,35 @@ def load_embedder_and_tokenizer(name: str, torch_dtype: str, **kwargs):
         "output_hidden_states": False,
     }
 
-    if name == "dpr":
-        # model = SentenceTransformer("sentence-transformers/facebook-dpr-question_encoder-multiset-base")
-        model = transformers.DPRContextEncoder.from_pretrained(
-            "facebook/dpr-ctx_encoder-single-nq-base"
-        )
-        tokenizer = transformers.AutoTokenizer.from_pretrained(
-            "facebook/dpr-ctx_encoder-single-nq-base"
-        )
-    elif name == "dpr_st":
+    resolved_name = EMBEDDER_HUB_IDS.get(name, name)
+    is_local_dir = os.path.isdir(resolved_name)
+
+    # DPR must be loaded as a *context* encoder: AutoModel maps model_type "dpr"
+    # to DPRQuestionEncoder, leaving ctx_encoder.* weights uninitialized.
+    dpr_config = None
+    if is_local_dir:
+        try:
+            dpr_config = transformers.AutoConfig.from_pretrained(resolved_name)
+        except Exception:
+            dpr_config = None
+    dpr_requested = (
+        name in {"dpr", "dpr-single", "dpr-multi"}
+        or "dpr-ctx_encoder" in resolved_name.lower()
+        or "dpr-ctx_encoder" in name.lower()
+        or _is_dpr_config(dpr_config)
+    )
+
+    if name == "dpr_st":
         # TODO figure out why model w/ sentence transformers gives different results.
         model = SentenceTransformer(
             "sentence-transformers/facebook-dpr-question_encoder-multiset-base"
         )
         tokenizer = model.tokenizer
-    elif name == "contriever":
-        model = transformers.AutoModel.from_pretrained(
-            "facebook/contriever", **model_kwargs
+    elif dpr_requested:
+        model = transformers.DPRContextEncoder.from_pretrained(
+            resolved_name, **model_kwargs
         )
-        tokenizer = transformers.AutoTokenizer.from_pretrained("facebook/contriever")
+        tokenizer = transformers.AutoTokenizer.from_pretrained(resolved_name)
     elif name == "bert":
         model = transformers.AutoModel.from_pretrained(
             "bert-base-uncased", **model_kwargs
@@ -165,7 +317,7 @@ def load_embedder_and_tokenizer(name: str, torch_dtype: str, **kwargs):
     elif name == "gtr_base_st":
         model = SentenceTransformer("sentence-transformers/gtr-t5-base")
         tokenizer = model.tokenizer
-    elif name == "gtr_large":
+    elif name == "gtr_large_st":
         model = SentenceTransformer("sentence-transformers/gtr-t5-large")
         tokenizer = model.tokenizer
     elif name == "gte_base":
@@ -243,7 +395,7 @@ def load_embedder_and_tokenizer(name: str, torch_dtype: str, **kwargs):
         tokenizer = transformers.AutoTokenizer.from_pretrained(name)
         tokenizer.pad_token = tokenizer.eos_token
     elif name.startswith("sentence-transformers/"):
-        model = SentenceTransformer(name)
+        model = SentenceTransformer(resolved_name)
         tokenizer = model.tokenizer
     elif name.startswith("nomic-ai/nomic-embed-text-v1"):
         model = SentenceTransformer(
@@ -252,8 +404,20 @@ def load_embedder_and_tokenizer(name: str, torch_dtype: str, **kwargs):
         tokenizer = model.tokenizer
     else:
         print(f"WARNING: Trying to initialize from unknown embedder {name}")
-        model = transformers.AutoModel.from_pretrained(name, **model_kwargs)
-        tokenizer = transformers.AutoTokenizer.from_pretrained(name)
+        config = None
+        try:
+            config = transformers.AutoConfig.from_pretrained(resolved_name)
+        except Exception:
+            config = None
+        if _is_dpr_config(config):
+            model = transformers.DPRContextEncoder.from_pretrained(
+                resolved_name, **model_kwargs
+            )
+        else:
+            model = transformers.AutoModel.from_pretrained(
+                resolved_name, **model_kwargs
+            )
+        tokenizer = transformers.AutoTokenizer.from_pretrained(resolved_name)
 
     # model = torch.compile(model)
     return model, tokenizer

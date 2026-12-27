@@ -4,6 +4,9 @@ import transformers
 
 NEW_ATTRIBUTES = {
     "embedder_torch_dtype": "float32",
+    "embedder_pooling": "auto",
+    "embedder_normalize": False,
+    "embedder_prefix": None,
 }
 
 

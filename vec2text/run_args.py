@@ -8,6 +8,7 @@ from transformers import MODEL_FOR_CAUSAL_LM_MAPPING
 
 from vec2text.models import (
     EMBEDDER_MODEL_NAMES,
+    EMBEDDER_POOLING_STRATEGIES,
     EMBEDDING_TRANSFORM_STRATEGIES,
     FREEZE_STRATEGIES,
 )
@@ -22,6 +23,27 @@ DATASET_NAMES = [
     "one_million_instructions",
     "one_million_paired_instructions",
 ]
+
+# BEIR corpora that can be prepared with `scripts/prepare_datasets.py` and used
+# as the training dataset (via `--dataset_name`).
+BEIR_DATASET_NAMES = [
+    "msmarco",
+    "trec-covid",
+    "nfcorpus",
+    "nq",
+    "hotpotqa",
+    "fiqa",
+    "arguana",
+    "webis-touche2020",
+    "quora",
+    "dbpedia-entity",
+    "scidocs",
+    "fever",
+    "climate-fever",
+    "scifact",
+]
+
+DATASET_NAMES = list(dict.fromkeys([*DATASET_NAMES, *BEIR_DATASET_NAMES]))
 
 
 @dataclass
@@ -53,6 +75,32 @@ class ModelArguments:
     )
     embedder_model_api: Optional[str] = field(
         default=None, metadata={"help": "API to get embeddings from"}
+    )
+    embedder_pooling: str = field(
+        default="auto",
+        metadata={
+            "help": (
+                "How to pool the embedder's token states into a sentence embedding. "
+                "'auto' selects the canonical pooling for the embedder "
+                "(mean for Contriever/E5, cls for ANCE/BGE-M3, pooler for DPR)."
+            ),
+            "choices": EMBEDDER_POOLING_STRATEGIES,
+        },
+    )
+    embedder_normalize: bool = field(
+        default=False,
+        metadata={
+            "help": "L2-normalize the embeddings produced by the embedder."
+        },
+    )
+    embedder_prefix: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional text prefix prepended to embedder inputs as '<prefix>: <text>'. "
+                "If unset, auto-detected (e.g. 'passage' for E5, 'search_document' for Nomic)."
+            )
+        },
     )
     embedder_gaussian_noise_level: float = field(
         default=0.0, metadata={"help": "noise level to add during training to embedder"}
@@ -315,7 +363,8 @@ class TrainingArguments(transformers.TrainingArguments):
     remove_unused_columns: bool = False
 
     # Do evaluation and logging on certain num steps.
-    evaluation_strategy: str = "steps"
+    # (transformers>=4.46 renamed `evaluation_strategy` to `eval_strategy`.)
+    eval_strategy: str = "steps"
     logging_strategy: str = "steps"
     save_strategy: str = "steps"
 
@@ -370,8 +419,13 @@ class TrainingArguments(transformers.TrainingArguments):
         self.report_to = (
             ["wandb"] if (self.use_wandb and (self.local_rank <= 0)) else []
         )
-        self.dataloader_pin_memory = True
-        num_workers = torch.cuda.device_count()
+        # Honor an explicit --dataloader_num_workers value; default (0) keeps the
+        # original behavior of one worker per GPU.
+        num_workers = (
+            self.dataloader_num_workers
+            if self.dataloader_num_workers > 0
+            else torch.cuda.device_count()
+        )
         os.environ["RAYON_RS_NUM_CPUS"] = str(
             num_workers
         )  # Sets threads for hf tokenizers

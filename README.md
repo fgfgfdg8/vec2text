@@ -28,6 +28,62 @@ pre-commit run --all
 
 ## Usage
 
+### Quick Start
+
+#### 1. Install uv
+
+This project uses [uv](https://github.com/astral-sh/uv) to manage the Python environment and pins **Python 3.12** via `.python-version`.
+
+```bash
+# Install uv (choose one)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# or, if you already have pip:
+pip install uv
+```
+
+#### 2. Create the environment and install dependencies
+
+Run from the repository root:
+
+```bash
+uv sync
+# Behind a proxy: proxychains uv sync
+```
+
+- `torch` is installed from PyTorch's **cu130** wheel index (CUDA 13.0 driver) via `[tool.uv.sources]` in `pyproject.toml`. If your driver targets a different CUDA version, update the `pytorch-cu130` index URL in `pyproject.toml` (e.g. `https://download.pytorch.org/whl/cu124`).
+- Model weights live under `models/weights/<model>` (this directory is git-ignored, so download or place the weights yourself). The training script auto-downloads any missing embedder / decoder weights into this folder using `scripts/hfd.sh`.
+- Training needs the NLTK tokenizer data: `python -c "import nltk; nltk.download('punkt'); nltk.download('punkt_tab')"` (already present under `~/nltk_data` on this machine).
+
+#### 3. Prepare datasets
+
+```bash
+python scripts/prepare_datasets.py
+# or a subset, or cap the number of documents:
+python scripts/prepare_datasets.py --datasets msmarco scifact arguana
+python scripts/prepare_datasets.py --datasets all --max-docs 100000
+```
+
+- BEIR zips / extracted corpora are stored under `VEC2TEXT_BEIR_DATASETS_DIR` (default: the sibling `unsupervised_corpus_poisoning/datasets` folder, falling back to `<repo>/datasets`) and cached as `text` datasets under `$VEC2TEXT_CACHE/beir_datasets` (default `~/.cache/inversion/beir_datasets`). `msmarco` is the default training corpus and is streamed directly from `corpus.jsonl` (no duplicate Arrow cache).
+- `--include-hub-val` additionally downloads the standard Hugging Face validation datasets (`ag_news`, `arxiv`, `wikibio`, ...), skipped automatically when offline. `--list` prints the known BEIR dataset names.
+- Validation corpora (e.g. `scifact,arguana`) can be selected at training time with `--val_datasets scifact,arguana`; `--val_datasets none` (default) only uses the training corpus's own validation split.
+
+#### 4. Train the inversion model (one command)
+
+After `uv sync`, just run the launcher — it automatically uses the repository `.venv` (no manual activation needed):
+
+```bash
+bash scripts/train_vec2text_local.sh --embedder_model_code contriever-msmarco
+bash scripts/train_vec2text_local.sh --embedder_model_code contriever
+bash scripts/train_vec2text_local.sh --embedder_model_code dpr-multi
+bash scripts/train_vec2text_local.sh --embedder_model_code e5-base-v2
+bash scripts/train_vec2text_local.sh --embedder_model_code ance
+bash scripts/train_vec2text_local.sh --embedder_model_code bge-m3
+```
+
+- `--embedder_model_code` supports: `contriever`, `contriever-msmarco`, `dpr-multi`, `dpr-single`, `e5-base-v2`, `ance`, `bge-m3` (or an explicit local model directory / Hugging Face repo id).
+- Missing embedder / decoder weights are downloaded with `scripts/hfd.sh`; embeddings use the canonical pooling for each embedder (mean for Contriever/E5, CLS for ANCE/BGE-M3, `pooler_output` for DPR) and E5 passes get the `passage: ` prefix automatically.
+- Defaults follow the original GTR recipe (`t5-base`, `msl=128`, 16 repeat tokens, batch size 128, `lr=1e-3`, `constant_with_warmup`, bf16, 100 epochs, frozen input embeddings) and launch `torch.distributed.run` across all visible GPUs. See **Local one-click training** under [Training a model](#training-a-model) for the full list of flags, or run `bash scripts/train_vec2text_local.sh --help`.
+
 The library can be used to embed text and then invert it, or invert directly from embeddings. First you'll need to construct a `Corrector` object which wraps the necessary models, embedders, and tokenizers:
 
 ### Load a model via `load_pretrained_corrector`
@@ -282,6 +338,32 @@ python run.py \
 ```
 
 If using DDP, run the same command using `torchrun run.py` instead of `python run.py`. You can upload these models to the Hugging Face Hub using our script by running `python scripts/upload_model.py <model_alias> <model_hub_name>`.
+
+### Local one-click training for Contriever / DPR / E5 / ANCE / BGE-M3
+
+`scripts/train_vec2text_local.sh` wraps the original GTR-style recipe (t5-base decoder, `msl=128`, 16 repeat tokens, batch size 128, `lr=1e-3`, `constant_with_warmup`, bf16, 100 epochs, frozen input embeddings) for the local environment:
+
+```bash
+# Setup (once): create the uv virtualenv
+uv sync
+
+# Train a zero-step inverter for one of the supported embedders:
+bash scripts/train_vec2text_local.sh --embedder_model_code contriever
+bash scripts/train_vec2text_local.sh --embedder_model_code contriever-msmarco
+bash scripts/train_vec2text_local.sh --embedder_model_code dpr-multi
+bash scripts/train_vec2text_local.sh --embedder_model_code e5-base-v2
+bash scripts/train_vec2text_local.sh --embedder_model_code ance
+bash scripts/train_vec2text_local.sh --embedder_model_code bge-m3
+```
+
+What the launcher does automatically:
+
+- **Models**: resolves the embedder / decoder from `models/weights` (and the sibling `unsupervised_corpus_poisoning/models/weights`), or downloads them with `scripts/hfd.sh` when missing. Embedders can also be passed as an explicit local directory or Hugging Face repo id.
+- **Embedding semantics** (matching the UCP retrieval code): Contriever / Contriever-msmarco / E5 use masked mean pooling, ANCE / BGE-M3 use CLS pooling, DPR uses the context-encoder `pooler_output`. E5 passages get the `passage: ` prefix automatically; normalization is off by default (enable with `--embedder_normalize 1`). Override with `--embedder_pooling mean|cls|pooler|last` or `--embedder_prefix`.
+- **Data**: uses the local MSMARCO corpus (`VEC2TEXT_MSMARCO_CORPUS_PATH` or the sibling UCP `datasets/msmarco/corpus.jsonl`) instead of downloading from the Hub. Any prepared BEIR corpus can be selected for training with `--dataset_name <name>` (e.g. `--dataset_name scifact`). Validation defaults to the training dataset's own validation split (`--val_datasets none`); use `--val_datasets scifact,arguana` for local BEIR corpora or `--val_datasets auto` for the standard Hub validation sets.
+- **Runtime**: launches `torch.distributed.run` on all visible GPUs (override with `--nproc_per_node`), auto-resumes the latest checkpoint (`--resume_from_checkpoint auto`), caches tokenized/frozen-embedding datasets under `VEC2TEXT_CACHE` (default `output/cache/inversion`), and defaults to offline mode (`HF_HUB_OFFLINE=1`, `WANDB_MODE=offline`).
+
+Useful flags: `--bf16/--fp16/--fp32`, `--use_frozen_embeddings_as_input 0` (compute embeddings on the fly instead of precomputing), `--use_wandb 1`, `--use_less_data N` (debug), `--` followed by any extra `vec2text/run.py` arguments. Run `bash scripts/train_vec2text_local.sh --help` for the full list.
 
 
 ## Pre-trained models

@@ -35,7 +35,23 @@ def sem(L: List[float]) -> float:
     result = scipy.stats.sem(np.array(L))
     if isinstance(result, np.ndarray):
         return result.mean().item()
+    if isinstance(result, (np.floating, np.integer)):
+        return result.item()
     return result
+
+
+def _sanitize_metrics(metrics: Dict) -> Dict:
+    """Convert numpy scalars/arrays into plain Python types for JSON logging."""
+    clean = {}
+    for key, value in metrics.items():
+        if isinstance(value, (np.floating, np.integer)):
+            value = value.item()
+        elif isinstance(value, np.ndarray):
+            value = value.tolist()
+        elif isinstance(value, torch.Tensor):
+            value = value.item() if value.numel() == 1 else value.tolist()
+        clean[key] = value
+    return clean
 
 
 def mean(L: Union[List[int], List[float]]) -> float:
@@ -395,14 +411,10 @@ class BaseTrainer(transformers.Trainer):
 
         if not len(decoded_preds):
             return {}
-        print("[pred]", decoded_preds[0])
-        print("[true]", decoded_labels[0])
-        print("\n\n")
-        print("[pred]", decoded_preds[1])
-        print("[true]", decoded_labels[1])
-        print("\n\n")
-        print("[pred]", decoded_preds[2])
-        print("[true]", decoded_labels[2])
+        for pred, true in list(zip(decoded_preds, decoded_labels))[:3]:
+            print("[pred]", pred)
+            print("[true]", true)
+            print("\n\n")
 
         # Compute sims of eval data using embedder.
         preds_sample = torch.tensor(preds_sample_list, device=self.args.device)[:128]
@@ -449,8 +461,18 @@ class BaseTrainer(transformers.Trainer):
         try:
             with torch.no_grad():
                 # self.inversion_trainer.model.noise_level = 0.0
+                embedder_prefix = getattr(self.model, "embedder_text_prefix", None)
+                preds_texts_for_emb = decoded_preds
+                labels_texts_for_emb = decoded_labels
+                if embedder_prefix:
+                    preds_texts_for_emb = [
+                        f"{embedder_prefix}: {text}" for text in decoded_preds
+                    ]
+                    labels_texts_for_emb = [
+                        f"{embedder_prefix}: {text}" for text in decoded_labels
+                    ]
                 preds_sample_retokenized = self.embedder_tokenizer(
-                    decoded_preds,
+                    preds_texts_for_emb,
                     padding=True,
                     truncation=False,
                     return_tensors="pt",
@@ -466,7 +488,10 @@ class BaseTrainer(transformers.Trainer):
                     ),
                 )
                 preds_sample_labels_retokenized = self.embedder_tokenizer(
-                    decoded_labels, padding=True, truncation=False, return_tensors="pt"
+                    labels_texts_for_emb,
+                    padding=True,
+                    truncation=False,
+                    return_tensors="pt",
                 )["input_ids"].to(preds_sample.device)
                 preds_sample_labels_retokenized = preds_sample_labels_retokenized[
                     : self.args.per_device_eval_batch_size, :
@@ -520,6 +545,7 @@ class BaseTrainer(transformers.Trainer):
                 f"{metric_key_prefix}_{k}": v for k, v in generation_metrics.items()
             }
             output.metrics.update(generation_metrics)
+        output = output._replace(metrics=_sanitize_metrics(output.metrics))
         return output
 
     def _remap_state_dict(self, state_dict: Dict) -> Dict:

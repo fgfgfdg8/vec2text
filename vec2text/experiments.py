@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import platform
 
 if platform.system() != "Windows":
     # Import breaks Windows, so don't import it if we're not on windows.
@@ -30,6 +31,7 @@ from vec2text.models import (
     InversionModelBagOfWords,
     InversionModelDecoderOnly,
     InversionModelNonAutoregressive,
+    embedder_text_prefix,
 )
 from vec2text.models.config import InversionConfig
 from vec2text.run_args import DataArguments, ModelArguments, TrainingArguments
@@ -135,6 +137,13 @@ class Experiment(abc.ABC):
             "max_seq_length": str(self.model_args.max_seq_length),
             "use_less_data": str(self.data_args.use_less_data),
             "embedder_model_api": str(self.model_args.embedder_model_api),
+            "embedder_pooling": str(self.model_args.embedder_pooling),
+            "embedder_normalize": str(self.model_args.embedder_normalize),
+            "embedder_prefix": str(
+                self.model_args.embedder_prefix
+                if self.model_args.embedder_prefix is not None
+                else embedder_text_prefix(self.model_args.embedder_model_name)
+            ),
         }
 
     def _setup_logging(self) -> None:
@@ -173,6 +182,7 @@ class Experiment(abc.ABC):
 
         # Save model_args and data_args before training. Trainer will save training_args.
         if training_args.local_rank <= 0:
+            os.makedirs(training_args.output_dir, exist_ok=True)
             torch.save(
                 self.data_args, os.path.join(training_args.output_dir, "data_args.bin")
             )
@@ -212,16 +222,28 @@ class Experiment(abc.ABC):
 
     def _get_checkpoint(self) -> Optional[str]:
         training_args = self.training_args
+        resume = training_args.resume_from_checkpoint
+        resume_mode = None
+        if isinstance(resume, str):
+            resume_value = resume.strip().lower()
+            if resume_value in {"auto", "true", "yes", "last", "latest"}:
+                resume_mode = "auto"
+                training_args.resume_from_checkpoint = None
+            elif resume_value in {"none", "false", "no", ""}:
+                resume_mode = "none"
+                training_args.resume_from_checkpoint = None
+            else:
+                resume_mode = "path"
+
         last_checkpoint = None
-        if (
-            os.path.isdir(training_args.output_dir)
-            and not training_args.overwrite_output_dir
-        ):
+        if os.path.isdir(training_args.output_dir):
             last_checkpoint = transformers.trainer_utils.get_last_checkpoint(
                 training_args.output_dir
             )
             if (
                 last_checkpoint is None
+                and resume_mode != "auto"
+                and not training_args.overwrite_output_dir
                 and len(os.listdir(training_args.output_dir)) > 0
             ):
                 raise ValueError(
@@ -239,7 +261,7 @@ class Experiment(abc.ABC):
         checkpoint = None
         if training_args.resume_from_checkpoint is not None:
             checkpoint = training_args.resume_from_checkpoint
-        elif last_checkpoint is not None:
+        elif last_checkpoint is not None and resume_mode != "none":
             checkpoint = last_checkpoint
 
         if checkpoint:
@@ -272,6 +294,15 @@ class Experiment(abc.ABC):
         return (self.training_args.local_rank <= 0) and (
             int(os.environ.get("LOCAL_RANK", 0)) <= 0
         )
+
+    @property
+    def _is_global_main_process(self) -> bool:
+        try:
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                return torch.distributed.get_rank() == 0
+        except Exception:
+            pass
+        return self._is_main_worker
 
     @property
     @abc.abstractmethod
@@ -394,6 +425,9 @@ class Experiment(abc.ABC):
         tokenize_fn = (
             tokenize_function_llama_chat if self.is_llama_chat else tokenize_function
         )
+        embedder_prefix = self.model_args.embedder_prefix
+        if embedder_prefix is None:
+            embedder_prefix = embedder_text_prefix(self.model_args.embedder_model_name)
         for key in raw_datasets:
             raw_datasets[key] = dataset_map_multi_worker(
                 dataset=raw_datasets[key],
@@ -407,6 +441,7 @@ class Experiment(abc.ABC):
                     if self.model_args.embedder_model_name
                     == "nomic-ai/nomic-embed-text-v1"
                     else None,
+                    embedder_prefix=embedder_prefix,
                 ),
                 batched=True,
                 num_proc=get_num_proc(),
@@ -442,6 +477,7 @@ class Experiment(abc.ABC):
                     num_proc=1,
                 )
             tokenized_datasets = datasets.DatasetDict(new_tokenized_datasets)
+        tokenized_datasets["train"].set_format("pt")
         ###########################################################################
         max_eval_samples = min(
             len(tokenized_datasets["validation"]), self.data_args.max_eval_samples
@@ -476,6 +512,9 @@ class Experiment(abc.ABC):
         tokenize_fn = (
             tokenize_function_llama_chat if self.is_llama_chat else tokenize_function
         )
+        embedder_prefix = self.model_args.embedder_prefix
+        if embedder_prefix is None:
+            embedder_prefix = embedder_text_prefix(self.model_args.embedder_model_name)
         for key in val_datasets_dict:
             val_datasets_dict[key] = dataset_map_multi_worker(
                 dataset=val_datasets_dict[key],
@@ -485,6 +524,7 @@ class Experiment(abc.ABC):
                     text_column_name="text",
                     max_seq_length=self.model_args.max_seq_length,
                     padding=False,
+                    embedder_prefix=embedder_prefix,
                 ),
                 remove_columns=["text"],
                 batched=True,
@@ -513,6 +553,8 @@ class Experiment(abc.ABC):
                     num_proc=1,
                 )
             val_datasets_dict = datasets.DatasetDict(new_tokenized_datasets)
+        for key in val_datasets_dict:
+            val_datasets_dict[key].set_format("pt")
         return val_datasets_dict
 
     def _load_val_datasets_uncached(
@@ -569,6 +611,7 @@ class Experiment(abc.ABC):
         train_dataset_path = os.environ.get(
             "VEC2TEXT_TRAIN_DATASET_PATH", train_dataset_path
         )
+        os.makedirs(DATASET_CACHE_PATH, exist_ok=True)
         if os.path.exists(train_dataset_path):
             print("loading train dataset from path:", train_dataset_path)
             train_datasets = datasets.load_from_disk(train_dataset_path)
@@ -578,16 +621,22 @@ class Experiment(abc.ABC):
                 tokenizer=tokenizer,
                 embedder_tokenizer=embedder_tokenizer,
             )
-            print("saving train_dataset to path:", train_dataset_path)
-            train_datasets.save_to_disk(
-                train_dataset_path,
-                max_shard_size="2GB",
-            )
+            if self._is_global_main_process:
+                print("saving train_dataset to path:", train_dataset_path)
+                os.makedirs(os.path.dirname(train_dataset_path), exist_ok=True)
+                train_datasets.save_to_disk(
+                    train_dataset_path,
+                    max_shard_size="2GB",
+                )
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.barrier()
         ######################################################################
         val_dataset_kwargs = {
             "dataset_name": "__".join(
                 ["ag_news", "arxiv", "xsum_doc", "xsum_summ", "wikibio"]
             ),
+            "val_datasets_mode": os.environ.get("VEC2TEXT_VAL_DATASETS", "auto"),
+            "beir_datasets_dir": os.environ.get("VEC2TEXT_BEIR_DATASETS_DIR", ""),
             **dataset_kwargs,
         }
         val_dataset_path = os.path.join(
@@ -596,15 +645,19 @@ class Experiment(abc.ABC):
         assert val_dataset_path != train_dataset_path
         if os.path.exists(val_dataset_path):
             val_datasets_dict = datasets.load_from_disk(val_dataset_path)
-            print("loaded dict of val datasets from", val_dataset_path)
+            print("loaded dict of val datasets from", val_dataset_path)
         else:
             val_datasets_dict = self._load_val_datasets_uncached(
                 model=model,
                 tokenizer=tokenizer,
                 embedder_tokenizer=embedder_tokenizer,
             )
-            print("saving val_dataset to path:", val_dataset_path)
-            val_datasets_dict.save_to_disk(val_dataset_path)
+            if len(val_datasets_dict) > 0 and self._is_global_main_process:
+                print("saving val_dataset to path:", val_dataset_path)
+                os.makedirs(os.path.dirname(val_dataset_path), exist_ok=True)
+                val_datasets_dict.save_to_disk(val_dataset_path)
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.barrier()
         ######################################################################
         val_datasets_dict[self.data_args.dataset_name] = train_datasets["validation"]
         train_dataset = train_datasets["train"]

@@ -13,6 +13,7 @@ def tokenize_function(
     max_seq_length: int,
     padding: bool = False,
     prefix: str = None,
+    embedder_prefix: str = None,
 ) -> Callable[[Dict], Dict]:
     def tokenize_function_inner(examples) -> Dict[str, torch.Tensor]:
         if prefix:
@@ -36,8 +37,11 @@ def tokenize_function(
             ]
             for ids in output["input_ids"]
         ]
+        embedder_texts = examples[text_column_name]
+        if embedder_prefix:
+            embedder_texts = [f"{embedder_prefix}: {text}" for text in embedder_texts]
         embedder_output = embedder_tokenizer(
-            examples[text_column_name],
+            embedder_texts,
             padding="max_length",
             truncation=True,
             max_length=max_seq_length,
@@ -63,6 +67,7 @@ def tokenize_function_llama_chat(
     padding: bool = False,
     # no-op for compatibility with other tokenization functions
     prefix: str = None,
+    embedder_prefix: str = None,
 ) -> Callable[[Dict], Dict]:
     """Use special tokenization for LLAMA chat models."""
 
@@ -123,18 +128,43 @@ def embed_dataset_batch(model: InversionModel, batch: Dict) -> Dict:
     assert "input_ids" in batch.keys(), f"invalid keys {batch.keys()}"
     assert hasattr(model, "call_embedding_model")
 
-    input_ids = batch["input_ids"]
-    inputs_str = model.tokenizer.batch_decode(input_ids, skip_special_tokens=True)
-    emb_input_ids = model.embedder_tokenizer(
-        inputs_str,
-        max_length=model.config.max_seq_length,
-        truncation=True,
-        padding="max_length",
-        return_tensors="pt",
-    ).to(next(model.parameters()).device)
+    device = next(model.parameters()).device
+    if (
+        "embedder_input_ids" in batch
+        and batch["embedder_input_ids"] is not None
+        and "embedder_attention_mask" in batch
+        and batch["embedder_attention_mask"] is not None
+    ):
+        # Reuse the tokenized embedder inputs produced by tokenize_function (this
+        # keeps any embedder-specific text prefix, e.g. E5's "passage: ").
+        emb_input_ids = batch["embedder_input_ids"]
+        emb_attention_mask = batch["embedder_attention_mask"]
+        if not torch.is_tensor(emb_input_ids):
+            emb_input_ids = torch.as_tensor(emb_input_ids)
+        if not torch.is_tensor(emb_attention_mask):
+            emb_attention_mask = torch.as_tensor(emb_attention_mask)
+    else:
+        input_ids = batch["input_ids"]
+        if not torch.is_tensor(input_ids):
+            input_ids = torch.as_tensor(input_ids)
+        inputs_str = model.tokenizer.batch_decode(input_ids, skip_special_tokens=True)
+        if hasattr(model, "format_embedder_texts"):
+            inputs_str = model.format_embedder_texts(inputs_str)
+        emb_inputs = model.embedder_tokenizer(
+            inputs_str,
+            max_length=model.config.max_seq_length,
+            truncation=True,
+            padding="max_length",
+            return_tensors="pt",
+        )
+        emb_input_ids = emb_inputs["input_ids"]
+        emb_attention_mask = emb_inputs["attention_mask"]
 
     with torch.no_grad():
-        batch["frozen_embeddings"] = model.call_embedding_model(**emb_input_ids)
+        batch["frozen_embeddings"] = model.call_embedding_model(
+            input_ids=emb_input_ids.to(device),
+            attention_mask=emb_attention_mask.to(device),
+        )
     return batch
 
 

@@ -1,0 +1,102 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vec2text"
+version = "0.0.13"
+description = "convert embedding vectors back to text"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "MIT" }
+authors = [
+    { name = "Jack Morris", email = "jxm3@cornell.edu" },
+]
+keywords = [
+    "text embedding inversion",
+    "embeddings",
+    "inversion",
+    "vec2text",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# Core runtime dependencies (mirrors requirements.txt).
+#
+# NOTE: torch is pinned to the CUDA 13.0 build (cu130) to match the WSL NVIDIA
+# driver on this machine (driver 581.80 reports CUDA 13.0). The CUDA 13.2 build
+# segfaults on this driver. torch is sourced from the dedicated PyTorch cu130
+# wheel index configured under [tool.uv.sources] below.
+#
+# NOTE: vec2text was written against the transformers 4.x API
+# (evaluation_strategy / group_by_length / include_inputs_for_metrics in
+# TrainingArguments, PreTrainedModel.from_pretrained with meta-device init, ...).
+# The transformers 5.x line renamed/removed several of those APIs, so the stack
+# stays on the 4.x series (sentence-transformers 4.x also requires <5.0.0).
+dependencies = [
+    # --- Core deep-learning / model stack ---
+    "torch==2.9.1",
+    "transformers==4.57.6",
+    "tokenizers>=0.22.0,<=0.23.0",
+    "huggingface-hub>=0.34.0,<1.0",
+    "accelerate==1.16.0",
+    "datasets==3.6.0",
+    "sentence-transformers==4.1.0",
+    "sentencepiece>=0.2.0",
+    "safetensors>=0.4.3",
+    # --- Evaluation / metrics ---
+    "evaluate==0.4.6",
+    "sacrebleu>=2.4",
+    "rouge-score>=0.1.2",
+    "bert-score>=0.3.13",
+    "absl-py>=2.1",
+    "six>=1.16",
+    # --- Numerical / data utilities ---
+    "numpy>=1.26,<3",
+    "scipy>=1.11",
+    "pandas>=2.0",
+    "scikit-learn>=1.4",
+    "tqdm>=4.66",
+    "tenacity>=8.2",
+    "nltk>=3.9",
+    "einops>=0.7",
+    "optimum>=1.20",
+    # --- API-based embedders / logging ---
+    "openai>=1.0",
+    "wandb>=0.17",
+    "protobuf>=4.25",
+    # --- Used by experiment_scripts ---
+    "beir>=2.0",
+    "tiktoken>=0.7",
+]
+
+[dependency-groups]
+dev = [
+    "pre-commit>=3.5",
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["vec2text*"]
+exclude = ["tests*", "experiment_scripts*", "results*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# ---------------------------------------------------------------------------
+# uv / PyTorch CUDA 13.0 wheel index
+# ---------------------------------------------------------------------------
+# torch is served from PyTorch's cu130 wheel index so that the CUDA runtime
+# version matches the installed driver (CUDA 13.0). All other packages are
+# resolved from the default PyPI index.
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
