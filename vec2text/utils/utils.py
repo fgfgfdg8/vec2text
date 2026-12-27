@@ -33,6 +33,12 @@ def get_world_size() -> int:
 
 
 def get_num_proc() -> int:
+    env_num_proc = os.environ.get("VEC2TEXT_NUM_PROC")
+    if env_num_proc:
+        try:
+            return max(1, int(env_num_proc))
+        except ValueError:
+            pass
     world_size: int = get_world_size()
     try:
         # os.sched_getaffinity respects schedulers, unlike cpu_count(), but it's only available

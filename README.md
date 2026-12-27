@@ -66,6 +66,7 @@ python scripts/prepare_datasets.py --datasets all --max-docs 100000
 - BEIR zips / extracted corpora are stored under `VEC2TEXT_BEIR_DATASETS_DIR` (default: the sibling `unsupervised_corpus_poisoning/datasets` folder, falling back to `<repo>/datasets`) and cached as `text` datasets under `$VEC2TEXT_CACHE/beir_datasets` (default `~/.cache/inversion/beir_datasets`). `msmarco` is the default training corpus and is streamed directly from `corpus.jsonl` (no duplicate Arrow cache).
 - `--include-hub-val` additionally downloads the standard Hugging Face validation datasets (`ag_news`, `arxiv`, `wikibio`, ...), skipped automatically when offline. `--list` prints the known BEIR dataset names.
 - Validation corpora (e.g. `scifact,arguana`) can be selected at training time with `--val_datasets scifact,arguana`; `--val_datasets none` (default) only uses the training corpus's own validation split.
+- To reuse already-downloaded BEIR data from the sibling `unsupervised_corpus_poisoning` repo instead of downloading, link it into the repo: `python scripts/prepare_datasets.py --symlink-from ../unsupervised_corpus_poisoning/datasets` (this creates `datasets/<name> -> ...` symlinks for every local corpus; already done in this workspace for `msmarco` and the other BEIR datasets).
 
 #### 4. Train the inversion model (one command)
 
@@ -364,6 +365,27 @@ What the launcher does automatically:
 - **Runtime**: launches `torch.distributed.run` on all visible GPUs (override with `--nproc_per_node`), auto-resumes the latest checkpoint (`--resume_from_checkpoint auto`), caches tokenized/frozen-embedding datasets under `VEC2TEXT_CACHE` (default `output/cache/inversion`), and defaults to offline mode (`HF_HUB_OFFLINE=1`, `WANDB_MODE=offline`).
 
 Useful flags: `--bf16/--fp16/--fp32`, `--use_frozen_embeddings_as_input 0` (compute embeddings on the fly instead of precomputing), `--use_wandb 1`, `--use_less_data N` (debug), `--` followed by any extra `vec2text/run.py` arguments. Run `bash scripts/train_vec2text_local.sh --help` for the full list.
+
+### Scheduled full pipeline (hypothesizer -> corrector) and time estimates
+
+- `scripts/vec2text_training_pipeline.py` waits until a tmux session stops (default: session `0`), no `reconstruction_model_train_trainer.py` process is running and the GPUs are free, then:
+  1. runs a short corrector speed benchmark (`scripts/benchmark_vec2text_corrector.py`) on the corrector GPU and estimates the full corrector stage duration (hypothesis precomputation + training);
+  2. trains the hypothesizer (zero-step inversion model) on GPU0 with the default recipe;
+  3. after the hypothesizer finishes, trains the corrector on GPU1 using the trained hypothesizer to generate hypotheses (the corrector depends on the hypothesizer, so stage 2 starts automatically once stage 1 completes);
+  4. on CUDA OOM, halves the per-device batch size and retries from the cached dataset;
+  5. writes live timing reports to `output/training_reports/vec2text_<embedder>_<dataset>_pipeline.{json,md}` (data prep time, steps/s, ETA, estimated/actual totals) and keeps training running until completion.
+- `scripts/launch_vec2text_pipeline.sh` starts the scheduler in a detached tmux session (`vec2text_pipeline`):
+
+```bash
+bash scripts/launch_vec2text_pipeline.sh          # defaults: contriever / t5-base / msmarco, waits for tmux session 0
+# or pass scheduler options, e.g. --embedder-model-code contriever --wait-tmux-session 0
+
+# monitor:
+tail -f output/logs/pipeline/scheduler.log
+cat output/training_reports/vec2text_contriever_msmarco_pipeline.md
+```
+
+Outputs default to `output/vec2text_models/<embedder>/<decoder>_<dataset>/{hypothesizer,corrector,hypothesizer_final}` and logs under `output/logs/pipeline/`.
 
 
 ## Pre-trained models

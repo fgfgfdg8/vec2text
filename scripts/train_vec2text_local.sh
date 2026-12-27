@@ -49,6 +49,9 @@ if [[ -d /usr/lib64-nvidia && ":${LD_LIBRARY_PATH:-}:" != *":/usr/lib64-nvidia:"
     export LD_LIBRARY_PATH="/usr/lib64-nvidia${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
+EXPERIMENT="${EXPERIMENT:-inversion}"
+CORRECTOR_MODEL_ALIAS="${CORRECTOR_MODEL_ALIAS:-}"
+CORRECTOR_MODEL_FROM_PRETRAINED="${CORRECTOR_MODEL_FROM_PRETRAINED:-}"
 EMBEDDER_MODEL_CODE="${EMBEDDER_MODEL_CODE:-contriever-msmarco}"
 LOCAL_MODEL_ROOT="${MODEL_ROOT:-${VEC2TEXT_MODEL_ROOT:-$REPO_ROOT/models/weights}}"
 EXTRA_MODEL_ROOTS="${EXTRA_MODEL_ROOTS:-$REPO_ROOT/../unsupervised_corpus_poisoning/models/weights}"
@@ -108,6 +111,12 @@ Options:
                                  dpr-multi, dpr-single, e5-base-v2, ance, bge-m3
   --model-root DIR               Local model root directory (default: <repo>/models/weights)
                                  Also configurable via MODEL_ROOT / VEC2TEXT_MODEL_ROOT.
+  --experiment NAME              Experiment type: inversion | corrector | ... (default: inversion)
+  --corrector_model_alias PATH_OR_ALIAS
+                                 Path to a trained hypothesizer (zero-step model) output dir
+                                 or directory of its final model; required for --experiment corrector
+  --corrector_model_from_pretrained PATH_OR_ALIAS
+                                 Alternatively load the hypothesizer via from_pretrained
   --decoder_model MODEL          Decoder seq2seq model (default: t5-base)
   --dataset_name NAME            Training dataset (default: msmarco; uses local
                                  corpus.jsonl from the sibling UCP repo when present)
@@ -165,6 +174,9 @@ while [[ $# -gt 0 ]]; do
             EMBEDDER_MODEL_CODE="${2:?Missing embedder model code}"; shift 2 ;;
         --model-root|--model_root) LOCAL_MODEL_ROOT="${2:?Missing model root}"; shift 2 ;;
         --decoder_model|--decoder-model) DECODER_MODEL="${2:?Missing decoder model}"; shift 2 ;;
+        --experiment) EXPERIMENT="${2:?Missing experiment name}"; shift 2 ;;
+        --corrector_model_alias|--corrector-model-alias) CORRECTOR_MODEL_ALIAS="${2:?Missing corrector model alias/path}"; shift 2 ;;
+        --corrector_model_from_pretrained|--corrector-model-from-pretrained) CORRECTOR_MODEL_FROM_PRETRAINED="${2:?Missing corrector model alias/path}"; shift 2 ;;
         --dataset_name|--dataset-name) DATASET_NAME="${2:?Missing dataset name}"; shift 2 ;;
         --max_seq_length|--max-seq-length) MAX_SEQ_LENGTH="${2:?Missing value}"; shift 2 ;;
         --num_repeat_tokens|--num-repeat-tokens) NUM_REPEAT_TOKENS="${2:?Missing value}"; shift 2 ;;
@@ -353,6 +365,7 @@ if [[ -z "${VEC2TEXT_MSMARCO_CORPUS_PATH:-}" ]]; then
     fi
 fi
 
+echo "experiment: $EXPERIMENT"
 echo "embedder_model_code: $EMBEDDER_MODEL_CODE"
 echo "embedder_model_path: $EMBEDDER_MODEL_DIR"
 echo "decoder_model: $DECODER_MODEL"
@@ -381,7 +394,7 @@ if [[ "$RESUME_VALUE" == "none" || "$RESUME_VALUE" == "false" || "$RESUME_VALUE"
 fi
 
 ARGS=(
-    --experiment inversion
+    --experiment "$EXPERIMENT"
     --model_name_or_path "$DECODER_MODEL_DIR"
     --embedder_model_name "$EMBEDDER_MODEL_DIR"
     --embedder_pooling "$EMBEDDER_POOLING"
@@ -414,6 +427,12 @@ ARGS=(
 
 if [[ -n "$EMBEDDER_PREFIX" ]]; then
     ARGS+=(--embedder_prefix "$EMBEDDER_PREFIX")
+fi
+if [[ -n "$CORRECTOR_MODEL_ALIAS" ]]; then
+    ARGS+=(--corrector_model_alias "$CORRECTOR_MODEL_ALIAS")
+fi
+if [[ -n "$CORRECTOR_MODEL_FROM_PRETRAINED" ]]; then
+    ARGS+=(--corrector_model_from_pretrained "$CORRECTOR_MODEL_FROM_PRETRAINED")
 fi
 if [[ -n "$EXP_NAME" ]]; then
     ARGS+=(--exp_name "$EXP_NAME")

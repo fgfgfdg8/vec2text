@@ -1,5 +1,6 @@
 import abc
 import functools
+import glob
 import hashlib
 import json
 import logging
@@ -407,6 +408,11 @@ class Experiment(abc.ABC):
         logger.info("Loading dataset '%s'...", self.data_args.dataset_name)
         raw_datasets = dataset_from_args(self.data_args)
 
+        os.makedirs(DATASET_CACHE_PATH, exist_ok=True)
+        self._temp_cache_files = []
+        dataset_hash = md5_hash_kwargs(**self.dataset_kwargs)
+        rank = os.environ.get("RANK", "0")
+
         # Remove extra features except for 'frozen_embeddings' which could be embeddings
         # saved to disk.
         column_names = list(raw_datasets["train"].features)
@@ -429,6 +435,10 @@ class Experiment(abc.ABC):
         if embedder_prefix is None:
             embedder_prefix = embedder_text_prefix(self.model_args.embedder_model_name)
         for key in raw_datasets:
+            tokenize_cache = os.path.join(
+                DATASET_CACHE_PATH, f"tmp_tokenized_{dataset_hash}_{key}_{rank}.arrow"
+            )
+            self._temp_cache_files.append(tokenize_cache)
             raw_datasets[key] = dataset_map_multi_worker(
                 dataset=raw_datasets[key],
                 map_fn=tokenize_fn(
@@ -446,6 +456,8 @@ class Experiment(abc.ABC):
                 batched=True,
                 num_proc=get_num_proc(),
                 remove_columns=column_names,
+                cache_file_name=tokenize_cache,
+                load_from_cache_file=False,
                 desc="Running tokenizer on dataset",
             )
         tokenized_datasets = raw_datasets
@@ -467,6 +479,11 @@ class Experiment(abc.ABC):
                 new_fingerprint = (
                     d._fingerprint + md5_hash_kwargs(**self.dataset_kwargs) + ""
                 )
+                frozen_cache = os.path.join(
+                    DATASET_CACHE_PATH,
+                    f"tmp_frozen_{new_fingerprint}_{key}_{rank}.arrow",
+                )
+                self._temp_cache_files.append(frozen_cache)
                 print("\tsaving precomputed embeddings to file:", new_fingerprint)
                 new_tokenized_datasets[key] = dataset_map_multi_worker(
                     dataset=d,
@@ -474,6 +491,8 @@ class Experiment(abc.ABC):
                     batched=True,
                     batch_size=self.training_args.per_device_train_batch_size,
                     new_fingerprint=new_fingerprint,
+                    cache_file_name=frozen_cache,
+                    load_from_cache_file=False,
                     num_proc=1,
                 )
             tokenized_datasets = datasets.DatasetDict(new_tokenized_datasets)
@@ -576,6 +595,17 @@ class Experiment(abc.ABC):
             val_datasets_dict=val_datasets_dict,
         )
 
+    @staticmethod
+    def _cleanup_temp_cache_files(paths: list) -> None:
+        for path in paths or []:
+            try:
+                base, ext = os.path.splitext(path)
+                for candidate in [path] + sorted(glob.glob(base + "*" + ext)):
+                    if os.path.isfile(candidate):
+                        os.remove(candidate)
+            except OSError as e:
+                logger.warning("Failed to remove temp cache file %s: %s", path, e)
+
     def load_train_and_val_datasets(
         self,
         model: transformers.PreTrainedModel,
@@ -621,6 +651,7 @@ class Experiment(abc.ABC):
                 tokenizer=tokenizer,
                 embedder_tokenizer=embedder_tokenizer,
             )
+            temp_cache_files = getattr(self, "_temp_cache_files", [])
             if self._is_global_main_process:
                 print("saving train_dataset to path:", train_dataset_path)
                 os.makedirs(os.path.dirname(train_dataset_path), exist_ok=True)
@@ -630,6 +661,10 @@ class Experiment(abc.ABC):
                 )
             if torch.distributed.is_available() and torch.distributed.is_initialized():
                 torch.distributed.barrier()
+            # Reload from the saved dataset so the temporary map cache files can be
+            # deleted (they can be very large for MSMARCO).
+            train_datasets = datasets.load_from_disk(train_dataset_path)
+            self._cleanup_temp_cache_files(temp_cache_files)
         ######################################################################
         val_dataset_kwargs = {
             "dataset_name": "__".join(

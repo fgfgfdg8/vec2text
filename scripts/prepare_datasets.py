@@ -18,6 +18,8 @@ Usage:
     python scripts/prepare_datasets.py
     python scripts/prepare_datasets.py --datasets msmarco scifact arguana
     python scripts/prepare_datasets.py --datasets all --max-docs 100000
+    # Reuse already-downloaded BEIR datasets (e.g. from the sibling UCP repo) via symlinks:
+    python scripts/prepare_datasets.py --symlink-from ../unsupervised_corpus_poisoning/datasets
     python scripts/prepare_datasets.py --list
 """
 
@@ -66,6 +68,16 @@ def parse_args():
         help="Only keep the first N documents of each corpus (default: all).",
     )
     parser.add_argument(
+        "--symlink-from",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Directory containing already-downloaded BEIR datasets (e.g. the sibling "
+            "unsupervised_corpus_poisoning/datasets). Every dataset folder found there "
+            "is linked as <repo>/datasets/<name> -> DIR/<name> instead of downloading."
+        ),
+    )
+    parser.add_argument(
         "--include-hub-val",
         action="store_true",
         help=(
@@ -90,6 +102,31 @@ def main():
     names = list(args.datasets)
     if "all" in names:
         names = list(BEIR_DATASET_NAMES)
+
+    repo_datasets_dir = os.path.join(REPO_ROOT, "datasets")
+    if args.symlink_from:
+        src_root = os.path.abspath(args.symlink_from)
+        if not os.path.isdir(src_root):
+            raise SystemExit(f"--symlink-from directory does not exist: {src_root}")
+        os.makedirs(repo_datasets_dir, exist_ok=True)
+        linked = []
+        for entry in sorted(os.listdir(src_root)):
+            src_dir = os.path.join(src_root, entry)
+            if not os.path.isfile(os.path.join(src_dir, "corpus.jsonl")):
+                continue
+            dst = os.path.join(repo_datasets_dir, entry)
+            if os.path.islink(dst) or os.path.isfile(dst):
+                os.remove(dst)
+            if os.path.islink(dst) or os.path.isfile(dst) or os.path.exists(dst):
+                print(f"[prepare_datasets] keeping existing {dst}", flush=True)
+                continue
+            os.symlink(src_dir, dst)
+            linked.append(entry)
+            print(f"[prepare_datasets] symlink {dst} -> {src_dir}", flush=True)
+        print(
+            f"[prepare_datasets] linked {len(linked)} dataset(s): {linked}",
+            flush=True,
+        )
 
     data_dir = args.data_dir or _default_local_beir_dir()
     print(f"[prepare_datasets] BEIR data dir: {data_dir}", flush=True)

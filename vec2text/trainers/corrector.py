@@ -1,6 +1,8 @@
 import functools
+import glob
 import logging
 import os
+import shutil
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import datasets
@@ -164,9 +166,20 @@ class Corrector(BaseTrainer):
         assert os.path.exists(cache_dir)
         ####
         cache_path = os.path.join(cache_dir, f"{dataset._fingerprint}_hypotheses.cache")
-        if not os.path.exists(cache_path):
+        complete = os.path.isdir(cache_path) and os.path.isfile(
+            os.path.join(cache_path, "dataset_info.json")
+        ) and os.path.isfile(os.path.join(cache_path, "state.json"))
+        if not complete:
+            if os.path.exists(cache_path):
+                # Incomplete dataset from an interrupted run; recompute.
+                shutil.rmtree(cache_path, ignore_errors=True)
             print(f"\t[{dataset.builder_name}] Saving hypotheses to path {cache_path}")
 
+            temp_files = []
+            map_cache = os.path.join(
+                cache_dir, f"{dataset._fingerprint}_hypotheses_map.arrow"
+            )
+            temp_files.append(map_cache)
             dataset = dataset_map_multi_worker(
                 dataset=dataset,
                 map_fn=functools.partial(
@@ -175,6 +188,13 @@ class Corrector(BaseTrainer):
                 ),
                 batched=True,
                 batch_size=(self.args.train_batch_size * 2),
+                # map_fn holds a CUDA model (inversion model + embedder); forking
+                # worker processes would break CUDA, so always map in-process.
+                num_proc=1,
+                # Write the large mapped dataset to disk instead of accumulating it
+                # in RAM (MSMARCO has 8.75M rows).
+                cache_file_name=map_cache,
+                load_from_cache_file=False,
                 desc="Precomputing hypotheses for data",
             )
 
@@ -189,13 +209,29 @@ class Corrector(BaseTrainer):
                         ).all(dim=1)
                     ).tolist()
 
+                filter_cache = os.path.join(
+                    cache_dir, f"{dataset._fingerprint}_hypotheses_filtered.arrow"
+                )
+                temp_files.append(filter_cache)
                 dataset = dataset.filter(
                     embedding_is_not_correct,
                     batched=True,
                     batch_size=1024,
+                    cache_file_name=filter_cache,
+                    load_from_cache_file=False,
                 )
                 print(f"filtered {old_length} datapoints to {len(dataset)}")
             dataset.save_to_disk(cache_path)
+            # Reload from the saved dataset and drop the temporary map files.
+            dataset = datasets.load_from_disk(cache_path)
+            for tmp_path in temp_files:
+                try:
+                    base, ext = os.path.splitext(tmp_path)
+                    for candidate in [tmp_path] + glob.glob(base + "*" + ext):
+                        if os.path.isfile(candidate):
+                            os.remove(candidate)
+                except OSError as e:
+                    logger.warning("Failed to remove temp hypothesis file %s: %s", tmp_path, e)
         else:
             logging.info("Loading hypotheses from path %s", cache_path)
             print(
@@ -726,6 +762,7 @@ class Corrector(BaseTrainer):
         model: CorrectorEncoderModel,
         inputs: Dict[str, torch.Tensor],
         return_outputs: bool = False,
+        **kwargs,
     ) -> Union[Tuple[torch.Tensor, Dict[str, torch.Tensor]], torch.Tensor]:
         batch_size, seq_length = inputs["input_ids"].shape
 
