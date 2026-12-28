@@ -18,6 +18,8 @@ EMBEDDER_MODEL_NAMES = [
     "e5-base-v2",
     "ance",
     "bge-m3",
+    "simlm",
+    "simlm-msmarco",
     "gte_base",
     "gtr_base",
     "gtr_base__random_init",
@@ -56,6 +58,8 @@ EMBEDDER_HUB_IDS = {
     "ance_tele": "OpenMatch/ance-tele_nq_psg-encoder",
     "bge-m3": "BAAI/bge-m3",
     "bge_m3": "BAAI/bge-m3",
+    "simlm": "intfloat/simlm-base-msmarco",
+    "simlm-msmarco": "intfloat/simlm-base-msmarco-finetuned",
     "gtr_base": "sentence-transformers/gtr-t5-base",
     "gtr_large": "sentence-transformers/gtr-t5-large",
     "gte_base": "thenlper/gte-base",
@@ -202,8 +206,8 @@ def infer_embedder_pooling(name: str, model: nn.Module, pooling: str = "auto") -
     """Decide how to turn an embedder's token states into a sentence embedding.
 
     ``auto`` reproduces the canonical pooling for the embedders supported here:
-    Contriever / E5 -> mean pooling, ANCE / BGE-M3 -> CLS, DPR -> ``pooler_output``
-    (which is the CLS/projected state of the DPR context encoder).
+    Contriever / E5 -> mean pooling, ANCE / BGE-M3 / SimLM -> CLS, DPR ->
+    ``pooler_output`` (which is the CLS/projected state of the DPR context encoder).
     """
     if pooling and pooling != "auto":
         if pooling not in EMBEDDER_POOLING_STRATEGIES:
@@ -236,6 +240,8 @@ def infer_embedder_pooling(name: str, model: nn.Module, pooling: str = "auto") -
     if "ance" in label:
         return "cls"
     if "bge" in label:
+        return "cls"
+    if "simlm" in label:
         return "cls"
     if "gtr" in label:
         return "mean"

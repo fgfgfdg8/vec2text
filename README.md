@@ -79,10 +79,12 @@ bash scripts/train_vec2text_local.sh --embedder_model_code dpr-multi
 bash scripts/train_vec2text_local.sh --embedder_model_code e5-base-v2
 bash scripts/train_vec2text_local.sh --embedder_model_code ance
 bash scripts/train_vec2text_local.sh --embedder_model_code bge-m3
+bash scripts/train_vec2text_local.sh --embedder_model_code simlm
+bash scripts/train_vec2text_local.sh --embedder_model_code simlm-msmarco
 ```
 
-- `--embedder_model_code` supports: `contriever`, `contriever-msmarco`, `dpr-multi`, `dpr-single`, `e5-base-v2`, `ance`, `bge-m3` (or an explicit local model directory / Hugging Face repo id).
-- Missing embedder / decoder weights are downloaded with `scripts/hfd.sh`; embeddings use the canonical pooling for each embedder (mean for Contriever/E5, CLS for ANCE/BGE-M3, `pooler_output` for DPR) and E5 passes get the `passage: ` prefix automatically.
+- `--embedder_model_code` supports: `contriever`, `contriever-msmarco`, `dpr-multi`, `dpr-single`, `e5-base-v2`, `ance`, `bge-m3`, `simlm`, `simlm-msmarco` (or an explicit local model directory / Hugging Face repo id).
+- Missing embedder / decoder weights are downloaded with `scripts/hfd.sh`; embeddings use the canonical pooling for each embedder (mean for Contriever/E5, CLS for ANCE/BGE-M3/SimLM, `pooler_output` for DPR) and E5 passes get the `passage: ` prefix automatically.
 - Defaults follow the original GTR recipe (`t5-base`, `msl=128`, 16 repeat tokens, batch size 128, `lr=1e-3`, `constant_with_warmup`, bf16, 100 epochs, frozen input embeddings) and launch `torch.distributed.run` across all visible GPUs. See **Local one-click training** under [Training a model](#training-a-model) for the full list of flags, or run `bash scripts/train_vec2text_local.sh --help`.
 
 The library can be used to embed text and then invert it, or invert directly from embeddings. First you'll need to construct a `Corrector` object which wraps the necessary models, embedders, and tokenizers:
@@ -340,7 +342,7 @@ python run.py \
 
 If using DDP, run the same command using `torchrun run.py` instead of `python run.py`. You can upload these models to the Hugging Face Hub using our script by running `python scripts/upload_model.py <model_alias> <model_hub_name>`.
 
-### Local one-click training for Contriever / DPR / E5 / ANCE / BGE-M3
+### Local one-click training for Contriever / DPR / E5 / ANCE / BGE-M3 / SimLM
 
 `scripts/train_vec2text_local.sh` wraps the original GTR-style recipe (t5-base decoder, `msl=128`, 16 repeat tokens, batch size 128, `lr=1e-3`, `constant_with_warmup`, bf16, 100 epochs, frozen input embeddings) for the local environment:
 
@@ -355,12 +357,14 @@ bash scripts/train_vec2text_local.sh --embedder_model_code dpr-multi
 bash scripts/train_vec2text_local.sh --embedder_model_code e5-base-v2
 bash scripts/train_vec2text_local.sh --embedder_model_code ance
 bash scripts/train_vec2text_local.sh --embedder_model_code bge-m3
+bash scripts/train_vec2text_local.sh --embedder_model_code simlm
+bash scripts/train_vec2text_local.sh --embedder_model_code simlm-msmarco
 ```
 
 What the launcher does automatically:
 
 - **Models**: resolves the embedder / decoder from `models/weights` (and the sibling `unsupervised_corpus_poisoning/models/weights`), or downloads them with `scripts/hfd.sh` when missing. Embedders can also be passed as an explicit local directory or Hugging Face repo id.
-- **Embedding semantics** (matching the UCP retrieval code): Contriever / Contriever-msmarco / E5 use masked mean pooling, ANCE / BGE-M3 use CLS pooling, DPR uses the context-encoder `pooler_output`. E5 passages get the `passage: ` prefix automatically; normalization is off by default (enable with `--embedder_normalize 1`). Override with `--embedder_pooling mean|cls|pooler|last` or `--embedder_prefix`.
+- **Embedding semantics** (matching the UCP retrieval code): Contriever / Contriever-msmarco / E5 use masked mean pooling, ANCE / BGE-M3 / SimLM use CLS pooling, DPR uses the context-encoder `pooler_output`. E5 passages get the `passage: ` prefix automatically; normalization is off by default (enable with `--embedder_normalize 1`). Override with `--embedder_pooling mean|cls|pooler|last` or `--embedder_prefix`.
 - **Data**: uses the local MSMARCO corpus (`VEC2TEXT_MSMARCO_CORPUS_PATH` or the sibling UCP `datasets/msmarco/corpus.jsonl`) instead of downloading from the Hub. Any prepared BEIR corpus can be selected for training with `--dataset_name <name>` (e.g. `--dataset_name scifact`). Validation defaults to the training dataset's own validation split (`--val_datasets none`); use `--val_datasets scifact,arguana` for local BEIR corpora or `--val_datasets auto` for the standard Hub validation sets.
 - **Runtime**: launches `torch.distributed.run` on all visible GPUs (override with `--nproc_per_node`), auto-resumes the latest checkpoint (`--resume_from_checkpoint auto`), caches tokenized/frozen-embedding datasets under `VEC2TEXT_CACHE` (default `output/cache/inversion`), and defaults to offline mode (`HF_HUB_OFFLINE=1`, `WANDB_MODE=offline`).
 

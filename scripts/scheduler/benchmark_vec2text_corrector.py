@@ -45,6 +45,8 @@ EMBEDDER_HUB_IDS = {
     "e5-base-v2": "intfloat/e5-base-v2",
     "ance": "sentence-transformers/msmarco-roberta-base-ance-firstp",
     "bge-m3": "BAAI/bge-m3",
+    "simlm": "intfloat/simlm-base-msmarco",
+    "simlm-msmarco": "intfloat/simlm-base-msmarco-finetuned",
 }
 DECODER_HUB_IDS = {
     "t5-base": "google-t5/t5-base",

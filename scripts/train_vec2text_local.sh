@@ -5,7 +5,7 @@ set -euo pipefail
 #
 # Supported embedders (pass with --embedder_model_code):
 #   contriever, contriever-msmarco, dpr-multi, dpr-single,
-#   e5-base-v2, ance, bge-m3
+#   e5-base-v2, ance, bge-m3, simlm, simlm-msmarco
 # You can also pass an explicit local model directory or a Hugging Face repo id.
 #
 # Model lookup order:
@@ -23,6 +23,8 @@ set -euo pipefail
 #   bash scripts/train_vec2text_local.sh --embedder_model_code e5-base-v2
 #   bash scripts/train_vec2text_local.sh --embedder_model_code ance
 #   bash scripts/train_vec2text_local.sh --embedder_model_code bge-m3
+#   bash scripts/train_vec2text_local.sh --embedder_model_code simlm
+#   bash scripts/train_vec2text_local.sh --embedder_model_code simlm-msmarco
 #   bash scripts/train_vec2text_local.sh --embedder_model_code bge-m3 --use_frozen_embeddings_as_input 0
 #
 # Hyperparameters default to the original vec2text GTR-style recipe
@@ -108,7 +110,8 @@ Options:
   --embedder_model_code CODE     Embedder code, local model dir, or HF repo id
                                  (default: contriever-msmarco).
                                  Supported codes: contriever, contriever-msmarco,
-                                 dpr-multi, dpr-single, e5-base-v2, ance, bge-m3
+                                 dpr-multi, dpr-single, e5-base-v2, ance, bge-m3,
+                                 simlm, simlm-msmarco
   --model-root DIR               Local model root directory (default: <repo>/models/weights)
                                  Also configurable via MODEL_ROOT / VEC2TEXT_MODEL_ROOT.
   --experiment NAME              Experiment type: inversion | corrector | ... (default: inversion)
@@ -234,6 +237,8 @@ declare -A EMBEDDER_HUB_IDS=(
     [e5-base-v2]="intfloat/e5-base-v2"
     [ance]="sentence-transformers/msmarco-roberta-base-ance-firstp"
     [bge-m3]="BAAI/bge-m3"
+    [simlm]="intfloat/simlm-base-msmarco"
+    [simlm-msmarco]="intfloat/simlm-base-msmarco-finetuned"
 )
 
 declare -A DECODER_HUB_IDS=(
@@ -351,6 +356,16 @@ fi
 # --- Environment --------------------------------------------------------------
 export USE_HUB_KERNELS=NO
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+# BaseTrainer.__init__ calls evaluate.load() for accuracy/sacrebleu/rouge, which
+# resolves its metric scripts through the HF cache. With HF_HOME unset it looks in an
+# empty ~/.cache and then blocks on an outbound HTTPS connect (TCP stays in SYN-SENT
+# forever, so HF_HUB_OFFLINE=1 does not save us) and the job never reaches training.
+if [[ -z "${HF_HOME:-}" && -d "$REPO_ROOT/../models/modules" ]]; then
+    export HF_HOME="$(cd "$REPO_ROOT/../models" && pwd)"
+fi
+# Never let `evaluate` touch the network: with HF_EVALUATE_OFFLINE unset it tries
+# the Hub first and each metric load can stall for minutes before falling back.
+export HF_EVALUATE_OFFLINE="${HF_EVALUATE_OFFLINE:-1}"
 export WANDB_MODE="${WANDB_MODE:-offline}"
 export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}}"
 export VEC2TEXT_CACHE

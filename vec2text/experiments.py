@@ -434,9 +434,13 @@ class Experiment(abc.ABC):
         embedder_prefix = self.model_args.embedder_prefix
         if embedder_prefix is None:
             embedder_prefix = embedder_text_prefix(self.model_args.embedder_model_name)
+        # The cache filename must stay unique per process: a second run of the same
+        # embedder would otherwise share the shard names, and the glob-based cleanup in
+        # _cleanup_temp_cache_files would delete the other run's shards mid-map.
         for key in raw_datasets:
             tokenize_cache = os.path.join(
-                DATASET_CACHE_PATH, f"tmp_tokenized_{dataset_hash}_{key}_{rank}.arrow"
+                DATASET_CACHE_PATH,
+                f"tmp_tokenized_{dataset_hash}_{key}_{rank}_{os.getpid()}.arrow",
             )
             self._temp_cache_files.append(tokenize_cache)
             raw_datasets[key] = dataset_map_multi_worker(
@@ -481,7 +485,7 @@ class Experiment(abc.ABC):
                 )
                 frozen_cache = os.path.join(
                     DATASET_CACHE_PATH,
-                    f"tmp_frozen_{new_fingerprint}_{key}_{rank}.arrow",
+                    f"tmp_frozen_{new_fingerprint}_{key}_{rank}_{os.getpid()}.arrow",
                 )
                 self._temp_cache_files.append(frozen_cache)
                 print("\tsaving precomputed embeddings to file:", new_fingerprint)
