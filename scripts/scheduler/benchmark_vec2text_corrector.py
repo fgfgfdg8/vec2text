@@ -8,12 +8,12 @@ num_repeat_tokens=16, corrector batch size 32, hypothesis generation batch size
   * generated hypotheses per second (InversionModel.generate)
   * hypothesis re-embedding examples per second (embedder forward)
 
-The measured rates are used by scripts/vec2text_training_pipeline.py to estimate
-how long the corrector stage (hypothesis precomputation + training) will take,
-before the hypothesizer has finished training.
+The measured rates are used by scripts/scheduler/vec2text_training_pipeline.py to
+estimate how long the corrector stage (hypothesis precomputation + training) will
+take, before the hypothesizer has finished training.
 
 Usage:
-    python scripts/benchmark_vec2text_corrector.py --output /tmp/bench.json
+    python scripts/scheduler/benchmark_vec2text_corrector.py --output /tmp/bench.json
 """
 
 from __future__ import annotations
@@ -26,7 +26,8 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+# This file lives in <repo>/scripts/scheduler/, so the repo root is three levels up.
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 

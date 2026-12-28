@@ -22,7 +22,7 @@ What it does
    attached and keeps updating the report until the pipeline ends).
 
 Example (full default run for contriever):
-    python scripts/vec2text_training_pipeline.py
+    python scripts/scheduler/vec2text_training_pipeline.py
 """
 
 from __future__ import annotations
@@ -45,7 +45,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+# This file lives in <repo>/scripts/scheduler/, so the repo root is three levels up.
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 SHELL_NAMES = {"bash", "sh", "zsh", "fish", "dash", "-bash", "-zsh", "-sh", "tmux"}
 
@@ -67,6 +68,9 @@ BAR_RE = re.compile(
 HYP_PRECOMPUTE_BAR_RE = re.compile(
     r"Precomputing hypotheses for data:.*?\|\s*(\d+)/(\d+)\s*\[[^\]]*\]"
 )
+# datasets' Dataset.map progress bar, e.g.
+#   Map:  21%|██        | 1818752/8753404 [26:03<2:12:16, 873.74 examples/s]
+MAP_BAR_RE = re.compile(r"Map:\s+\d+%\|[^|]*\|\s*(\d+)/(\d+)\s*\[")
 FILTERED_RE = re.compile(r"filtered (\d+) datapoints to (\d+)")
 TRAIN_DATASET_PATH_RE = re.compile(
     r"(?:saving train_dataset to path|loading train dataset from path):\s*(.+)$"
@@ -118,10 +122,17 @@ class Logger:
 # Trigger waiting
 # ---------------------------------------------------------------------------
 def tmux_session_busy(session: str) -> bool:
-    """Return True if the tmux session exists and has a non-shell foreground process."""
+    """Return True if the named tmux session has a non-shell foreground process.
+
+    The target is pinned with ``=`` because the scheduler itself runs inside a tmux
+    session: a bare numeric target like ``0`` would otherwise be resolved as *window 0*
+    of the current session (i.e. the scheduler's own pane), so the wait would never end.
+    Panes belonging to the scheduler process are ignored as well.
+    """
+    target = session if session.startswith("=") else f"={session}:"
     try:
         r = subprocess.run(
-            ["tmux", "has-session", "-t", session],
+            ["tmux", "has-session", "-t", target],
             capture_output=True,
             text=True,
         )
@@ -130,14 +141,31 @@ def tmux_session_busy(session: str) -> bool:
     if r.returncode != 0:
         return False
     r2 = subprocess.run(
-        ["tmux", "list-panes", "-t", session, "-F", "#{pane_current_command}"],
+        [
+            "tmux",
+            "list-panes",
+            "-t",
+            target,
+            "-F",
+            "#{pane_current_command}\t#{pane_pid}",
+        ],
         capture_output=True,
         text=True,
     )
     if r2.returncode != 0:
         return False
-    cmds = [c.strip() for c in r2.stdout.splitlines() if c.strip()]
-    busy = [c for c in cmds if c not in SHELL_NAMES]
+    my_pid = os.getpid()
+    busy = []
+    for line in r2.stdout.splitlines():
+        cmd, _, pid = line.partition("\t")
+        cmd = cmd.strip()
+        pid = pid.strip()
+        if not cmd:
+            continue
+        if pid.isdigit() and int(pid) == my_pid:
+            continue
+        if cmd not in SHELL_NAMES:
+            busy.append(cmd)
     return bool(busy)
 
 
@@ -206,14 +234,14 @@ def wait_for_trigger(args: argparse.Namespace, logger: Logger) -> None:
             gpus_free = True
         else:
             gpus_free = all(u <= args.gpu_free_threshold_mb for u in gpu_used)
-        gpus_free_flag = bool(gpus_free)
-        status_key = (tmux_busy, bool(procs), gpus_free_flag)
-        if status_key != last_status:
-            logger.log(
-                f"Trigger status: tmux[{args.wait_tmux_session}]_busy={tmux_busy}, "
-                f"matching_processes={len(procs)}, gpu_used_mb={gpu_used}"
-            )
-            last_status = status_key
+        status = (
+            f"tmux[{args.wait_tmux_session}]_busy={tmux_busy}",
+            f"matching_processes={len(procs)}",
+            f"gpu_used_mb={gpu_used}",
+        )
+        if status != last_status:
+            logger.log("Trigger status: " + ", ".join(status))
+            last_status = status
         if not tmux_busy and not procs and gpus_free:
             logger.log("Trigger condition satisfied. Starting the vec2text pipeline.")
             return
@@ -230,6 +258,7 @@ class StageMonitor:
         self.num_epochs = float(num_epochs)
         self.epoch_samples: List[Tuple[float, float]] = []
         self.precompute_by_total: Dict[int, List[Tuple[float, int]]] = {}
+        self.map_by_total: Dict[int, List[Tuple[float, int]]] = {}
         self.train_num_examples: Optional[int] = None
         self.markers: Dict[str, float] = {}
         self._trainer_state_cache_key: Optional[Tuple[str, float]] = None
@@ -262,6 +291,17 @@ class StageMonitor:
                 samples.append((now, done))
                 if len(samples) > 50:
                     del samples[:-50]
+
+        # dataset.map progress bar used while precomputing frozen embeddings,
+        # e.g. "Map:  21%|##   | 1818752/8753404 [26:03<2:12:16, 873.74 examples/s]"
+        m = MAP_BAR_RE.search(line)
+        if m:
+            self.markers.setdefault("embedding_precompute_progress", now)
+            done, total = int(m.group(1)), int(m.group(2))
+            samples = self.map_by_total.setdefault(total, [])
+            samples.append((now, done))
+            if len(samples) > 50:
+                del samples[:-50]
 
         m = FILTERED_RE.search(line)
         if m:
@@ -449,6 +489,30 @@ class StageMonitor:
         if precompute:
             st["precompute"] = precompute
 
+        # frozen-embedding precompute (datasets Dataset.map) progress. This is the
+        # dominant startup cost of the hypothesizer, so surface it while it runs.
+        emb_pc: Dict[str, Any] = st.get("embedding_precompute") or {}
+        if self.map_by_total:
+            main_total = max(self.map_by_total.keys())
+            samples = self.map_by_total[main_total]
+            et0, ed0 = samples[0]
+            et1, ed1 = samples[-1]
+            emb_pc["total_examples"] = main_total
+            emb_pc["done_examples"] = ed1
+            emb_pc["percent"] = round(100.0 * ed1 / main_total, 4) if main_total else None
+            if ed1 > ed0 and et1 > et0:
+                erate = (ed1 - ed0) / (et1 - et0)
+                emb_pc["examples_per_second"] = erate
+                if ed1 >= main_total:
+                    emb_pc["eta_seconds"] = 0.0
+                    emb_pc["eta_human"] = "0s"
+                else:
+                    emb_pc["eta_seconds"] = (main_total - ed1) / erate if erate > 0 else None
+                    emb_pc["eta_human"] = fmt_duration(emb_pc.get("eta_seconds"))
+            emb_pc["updated_at"] = iso_now()
+        if emb_pc:
+            st["embedding_precompute"] = emb_pc
+
         st["max_steps"] = max_steps
         st["steps_per_epoch"] = steps_per_epoch
         st["train_num_examples"] = self.train_num_examples
@@ -529,7 +593,7 @@ def run_corrector_benchmark(args: argparse.Namespace, state: Dict[str, Any], log
     bench_log = Path(args.logs_dir) / "corrector_benchmark.log"
     cmd = [
         sys.executable,
-        str(Path(args.repo_root) / "scripts" / "benchmark_vec2text_corrector.py"),
+        str(Path(args.repo_root) / "scripts" / "scheduler" / "benchmark_vec2text_corrector.py"),
         "--embedder-model-code",
         args.embedder_model_code,
         "--decoder-model",
@@ -665,6 +729,13 @@ def write_reports(state: Dict[str, Any], args: argparse.Namespace, logger: Logge
         if st.get("marker_offsets_seconds"):
             markers = ", ".join(f"{k}=+{fmt_duration(v)}" for k, v in st["marker_offsets_seconds"].items())
             lines.append(f"- Phase markers (from process start): {markers}")
+        emb = st.get("embedding_precompute")
+        if emb:
+            lines.append(f"- Frozen-embedding precompute: "
+                         f"{emb.get('done_examples', '?')}/{emb.get('total_examples', '?')} examples"
+                         + (f" ({emb.get('percent'):.2f}%)" if emb.get("percent") is not None else "")
+                         + (f", {emb.get('examples_per_second'):.2f} examples/s" if emb.get("examples_per_second") else "")
+                         + (f", ETA {emb.get('eta_human')}" if emb.get("eta_human") else ""))
         pc = st.get("precompute")
         if pc:
             lines.append(f"- Hypothesis precompute: "
@@ -865,6 +936,21 @@ def log_stage_status(stage: Dict[str, Any], logger: Logger) -> None:
     name = stage["name"]
     status = stage.get("status")
     if status == "running":
+        emb_pc = stage.get("embedding_precompute") or {}
+        if (
+            emb_pc
+            and emb_pc.get("total_examples")
+            and emb_pc.get("done_examples") is not None
+            and not stage.get("current_step")
+        ):
+            logger.log(
+                f"[{name}] precomputing frozen embeddings: "
+                f"{emb_pc['done_examples']}/{emb_pc['total_examples']} "
+                f"({emb_pc.get('percent', 0):.2f}%)"
+                + (f" {emb_pc['examples_per_second']:.2f} examples/s" if emb_pc.get("examples_per_second") else "")
+                + (f" eta {emb_pc.get('eta_human')}" if emb_pc.get("eta_human") else "")
+            )
+            return
         pc = stage.get("precompute") or {}
         if pc and pc.get("total_examples") and pc.get("done_examples") is not None and not stage.get("current_step"):
             logger.log(
@@ -989,6 +1075,7 @@ def run_stage(
             "last_logged_epoch",
             "marker_offsets_seconds",
             "precompute",
+            "embedding_precompute",
             "updated_at",
             "final_metrics",
         ):

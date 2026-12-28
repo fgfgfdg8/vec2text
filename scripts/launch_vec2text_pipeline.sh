@@ -21,18 +21,28 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
     PYTHON_BIN="python3"
 fi
 
-if tmux has-session -t "$SESSION" 2>/dev/null; then
+# Pin the target with '=' so tmux does not resolve it as a window of the current
+# session (e.g. "0" would mean window 0 of the session we are running in).
+if tmux has-session -t "=$SESSION:" 2>/dev/null; then
     echo "tmux session '$SESSION' already exists. Attach with: tmux attach -t $SESSION" >&2
     exit 1
 fi
 
 mkdir -p "$REPO_ROOT/output/logs/pipeline"
+INNER="cd $(printf '%q' "$REPO_ROOT") && exec $(printf '%q' "$PYTHON_BIN") -u scripts/scheduler/vec2text_training_pipeline.py"
 if [[ $# -gt 0 ]]; then
-    ARGS_STR="$(printf '%q ' "$@")"
-else
-    ARGS_STR=""
+    # NOTE: `printf '%q ' "$@"` with zero arguments still emits "'' ", which would
+    # be passed to argparse as an empty positional argument and abort the scheduler.
+    printf -v QUOTED_ARGS '%q ' "$@"
+    INNER+=" $QUOTED_ARGS"
 fi
-INNER="cd $(printf '%q' "$REPO_ROOT") && exec $(printf '%q' "$PYTHON_BIN") -u scripts/vec2text_training_pipeline.py $ARGS_STR"
 tmux new-session -d -s "$SESSION" -c "$REPO_ROOT" "$INNER"
+
+# Fail loudly instead of silently dropping the session when the scheduler aborts.
+if ! tmux has-session -t "=$SESSION:" 2>/dev/null; then
+    echo "Scheduler exited immediately. Check: $REPO_ROOT/output/logs/pipeline/scheduler.log" >&2
+    exit 1
+fi
+
 echo "Started tmux session '$SESSION' (attach: tmux attach -t $SESSION)."
 echo "Scheduler log: $REPO_ROOT/output/logs/pipeline/scheduler.log"

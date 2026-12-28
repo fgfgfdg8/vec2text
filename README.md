@@ -368,8 +368,8 @@ Useful flags: `--bf16/--fp16/--fp32`, `--use_frozen_embeddings_as_input 0` (comp
 
 ### Scheduled full pipeline (hypothesizer -> corrector) and time estimates
 
-- `scripts/vec2text_training_pipeline.py` waits until a tmux session stops (default: session `0`), no `reconstruction_model_train_trainer.py` process is running and the GPUs are free, then:
-  1. runs a short corrector speed benchmark (`scripts/benchmark_vec2text_corrector.py`) on the corrector GPU and estimates the full corrector stage duration (hypothesis precomputation + training);
+- `scripts/scheduler/vec2text_training_pipeline.py` waits until a tmux session stops (default: session `0`), no `reconstruction_model_train_trainer.py` process is running and the GPUs are free, then:
+  1. runs a short corrector speed benchmark (`scripts/scheduler/benchmark_vec2text_corrector.py`) on the corrector GPU and estimates the full corrector stage duration (hypothesis precomputation + training);
   2. trains the hypothesizer (zero-step inversion model) on GPU0 with the default recipe;
   3. after the hypothesizer finishes, trains the corrector on GPU1 using the trained hypothesizer to generate hypotheses (the corrector depends on the hypothesizer, so stage 2 starts automatically once stage 1 completes);
   4. on CUDA OOM, halves the per-device batch size and retries from the cached dataset;
