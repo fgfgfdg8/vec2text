@@ -410,6 +410,20 @@ class TrainingArguments(transformers.TrainingArguments):
 
     include_inputs_for_metrics: bool = True
 
+    dynamic_padding: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Pad each batch to its own longest sequence instead of always "
+                "padding to max_seq_length. With group_by_length this skips the "
+                "padded tail (~36% of decoder tokens). Loss and gradients are "
+                "numerically identical (causal decoder attention never looks at "
+                "the trailing pad positions and the loss ignores them). Set to "
+                "False to reproduce the old fixed max_seq_length padding exactly."
+            )
+        },
+    )
+
     def __setattr__(self, name, value):
         super(transformers.TrainingArguments, self).__setattr__(name, value)
 

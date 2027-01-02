@@ -1,9 +1,10 @@
 import json
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import transformers
 from sentence_transformers import SentenceTransformer
 
@@ -200,6 +201,151 @@ def _read_local_pooling_config(path: str) -> Optional[str]:
     if cfg.get("pooling_mode_mean_tokens"):
         return "mean"
     return None
+
+
+def _st_modules(path: str) -> List[Dict[str, Any]]:
+    """Parse sentence-transformers' ``modules.json`` ([] when absent)."""
+    if not path or not os.path.isdir(path):
+        return []
+    modules_file = os.path.join(path, "modules.json")
+    if not os.path.isfile(modules_file):
+        return []
+    try:
+        with open(modules_file, "r", encoding="utf-8") as f:
+            modules = json.load(f)
+    except Exception:
+        return []
+    return modules if isinstance(modules, list) else []
+
+
+def _load_st_tensors(module_dir: str) -> Dict[str, torch.Tensor]:
+    """Load the tensors of a sentence-transformers sub-module (safetensors or .bin)."""
+    state: Dict[str, torch.Tensor] = {}
+    if not module_dir or not os.path.isdir(module_dir):
+        return state
+    safetensors_file = os.path.join(module_dir, "model.safetensors")
+    if os.path.isfile(safetensors_file):
+        try:
+            from safetensors.torch import load_file as _load_safetensors
+
+            state = dict(_load_safetensors(safetensors_file))
+        except Exception:
+            state = {}
+    if not state:
+        bin_file = os.path.join(module_dir, "pytorch_model.bin")
+        if os.path.isfile(bin_file):
+            try:
+                state = dict(torch.load(bin_file, map_location="cpu", weights_only=True))
+            except Exception:
+                state = {}
+    return state
+
+
+def _st_head_ops(path: str) -> List[str]:
+    """Return the sentence-transformers head ops for a checkpoint (in module order)."""
+    ops: List[str] = []
+    for module in _st_modules(path):
+        mtype = str(module.get("type", "")).lower()
+        if mtype.endswith("dense"):
+            ops.append("dense")
+        elif mtype.endswith("layernorm"):
+            ops.append("layernorm")
+        elif mtype.endswith("normalize"):
+            ops.append("normalize")
+    return ops
+
+
+def embedder_head_signature(name: str) -> str:
+    """Stable signature of the sentence-transformers head (for dataset cache keys).
+
+    ``AutoModel`` only loads the bare transformer, so the head modules
+    (``2_Dense`` / ``3_LayerNorm`` / ``2_Normalize``) are attached separately by
+    ``attach_sentence_head``. Changing those ops changes the embeddings, so the
+    signature has to be part of the cache key.
+    """
+    path = EMBEDDER_HUB_IDS.get(name, name)
+    if not os.path.isdir(path):
+        return ""
+    return ",".join(_st_head_ops(path))
+
+
+def attach_sentence_head(
+    model: nn.Module, path: str, default_pooling: Optional[str] = None
+) -> nn.Module:
+    """Attach sentence-transformers head modules to a bare encoder.
+
+    sentence-transformers packs an encoder as ``Transformer -> Pooling -> [Dense]
+    -> [LayerNorm] -> [Normalize]``. ANCE is ``cls -> 2_Dense -> 3_LayerNorm`` and
+    BGE-M3 / E5 are ``pooling -> Normalize``; loading them with ``AutoModel``
+    silently drops those modules, which changes the sentence embedding completely
+    (ANCE: cosine to the real embedding is ~0; BGE-M3 / E5: unnormalised instead of
+    unit norm). The weights are kept as non-persistent buffers so they follow the
+    model's device/dtype and are not written into the checkpoint (they are
+    re-attached from the embedder directory on load).
+    """
+    if not path or not os.path.isdir(path):
+        return model
+    pooling = _read_local_pooling_config(path) or default_pooling
+    if pooling:
+        model._vec2text_pooling = pooling
+    ops: List[str] = []
+    for module in _st_modules(path):
+        mtype = str(module.get("type", "")).lower()
+        mpath = os.path.join(str(path), str(module.get("path", "")))
+        if mtype.endswith("dense"):
+            state = _load_st_tensors(mpath)
+            weight = state.get("linear.weight", state.get("weight"))
+            bias = state.get("linear.bias", state.get("bias"))
+            if weight is not None:
+                model.register_buffer("_vec2text_dense_weight", weight.float(), persistent=False)
+                if bias is not None:
+                    model.register_buffer("_vec2text_dense_bias", bias.float(), persistent=False)
+                ops.append("dense")
+        elif mtype.endswith("layernorm"):
+            state = _load_st_tensors(mpath)
+            weight = state.get("norm.weight", state.get("weight", state.get("gamma")))
+            bias = state.get("norm.bias", state.get("bias", state.get("beta")))
+            if weight is not None:
+                model.register_buffer(
+                    "_vec2text_layernorm_weight", weight.float(), persistent=False
+                )
+                if bias is None:
+                    bias = torch.zeros_like(weight, dtype=torch.float32)
+                model.register_buffer("_vec2text_layernorm_bias", bias.float(), persistent=False)
+                ops.append("layernorm")
+        elif mtype.endswith("normalize"):
+            ops.append("normalize")
+    model._vec2text_head_ops = ops
+    return model
+
+
+def apply_sentence_head(model: nn.Module, embeddings: torch.Tensor) -> torch.Tensor:
+    """Apply the sentence-transformers head ops recorded on ``model`` (in order)."""
+    out = embeddings
+    for op in getattr(model, "_vec2text_head_ops", None) or []:
+        if op == "dense":
+            weight = getattr(model, "_vec2text_dense_weight", None)
+            if weight is not None:
+                bias = getattr(model, "_vec2text_dense_bias", None)
+                out = F.linear(
+                    out.float(),
+                    weight.to(out.device),
+                    bias.to(out.device) if bias is not None else None,
+                )
+        elif op == "layernorm":
+            weight = getattr(model, "_vec2text_layernorm_weight", None)
+            if weight is not None:
+                bias = getattr(model, "_vec2text_layernorm_bias", None)
+                out = F.layer_norm(
+                    out.float(),
+                    (out.shape[-1],),
+                    weight.to(out.device),
+                    bias.to(out.device) if bias is not None else None,
+                    eps=1e-5,
+                )
+        elif op == "normalize":
+            out = F.normalize(out.float(), p=2, dim=-1)
+    return out
 
 
 def infer_embedder_pooling(name: str, model: nn.Module, pooling: str = "auto") -> str:
@@ -424,6 +570,13 @@ def load_embedder_and_tokenizer(name: str, torch_dtype: str, **kwargs):
                 resolved_name, **model_kwargs
             )
         tokenizer = transformers.AutoTokenizer.from_pretrained(resolved_name)
+
+    # Attach the sentence-transformers head (Dense / LayerNorm / Normalize).
+    # AutoModel only loads the bare transformer, so without this ANCE loses its
+    # 2_Dense + 3_LayerNorm projection (cosine ~0 to the real embedding) and
+    # BGE-M3 / E5 lose their Normalize (norm ~26 / ~13 instead of 1).
+    if not isinstance(model, SentenceTransformer):
+        attach_sentence_head(model, resolved_name)
 
     # model = torch.compile(model)
     return model, tokenizer

@@ -32,6 +32,7 @@ from vec2text.models import (
     InversionModelBagOfWords,
     InversionModelDecoderOnly,
     InversionModelNonAutoregressive,
+    embedder_head_signature,
     embedder_text_prefix,
 )
 from vec2text.models.config import InversionConfig
@@ -132,7 +133,7 @@ class Experiment(abc.ABC):
 
     @property
     def dataset_kwargs(self) -> Dict[str, str]:
-        return {
+        kwargs = {
             "model_name": self.model_args.model_name_or_path,
             "embedder_name": self.model_args.embedder_model_name,
             "max_seq_length": str(self.model_args.max_seq_length),
@@ -146,6 +147,14 @@ class Experiment(abc.ABC):
                 else embedder_text_prefix(self.model_args.embedder_model_name)
             ),
         }
+        # Embedders shipped as sentence-transformers checkpoints carry head modules
+        # (ANCE: 2_Dense + 3_LayerNorm, BGE-M3/E5: 2_Normalize) that are applied on
+        # top of the pooling. Only add the signature when the head is non-empty so
+        # caches of plain encoders (contriever / simlm / dpr) stay valid.
+        head_signature = embedder_head_signature(self.model_args.embedder_model_name)
+        if head_signature:
+            kwargs["embedder_head_ops"] = head_signature
+        return kwargs
 
     def _setup_logging(self) -> None:
         logging.basicConfig(
@@ -163,6 +172,23 @@ class Experiment(abc.ABC):
             self.evaluate()
         else:
             self.train()
+
+    def precompute_datasets(self) -> None:
+        """Build and persist the train/validation dataset caches, then exit.
+
+        Triggered by ``VEC2TEXT_CACHE_ONLY=1`` (see ``vec2text/run.py``). The
+        tokenization + frozen-embedding precompute is the expensive data
+        preparation step for an embedder; this lets it run ahead of time
+        alongside other training jobs, so a later training run hits the cache.
+        """
+        logger.info("VEC2TEXT_CACHE_ONLY: building dataset caches (no training)")
+        model = self.load_model()
+        self.load_train_and_val_datasets(
+            model=model,
+            tokenizer=model.tokenizer,
+            embedder_tokenizer=model.embedder_tokenizer,
+        )
+        logger.info("VEC2TEXT_CACHE_ONLY: dataset caches are ready; skipping training")
 
     def train(self) -> Dict:
         # *** Training ***
@@ -387,12 +413,13 @@ class Experiment(abc.ABC):
     def get_collator(
         self, tokenizer: transformers.PreTrainedTokenizer
     ) -> transformers.DataCollatorForSeq2Seq:
+        dynamic_padding = bool(getattr(self.training_args, "dynamic_padding", True))
         return transformers.DataCollatorForSeq2Seq(
             tokenizer,
             model=None,
             label_pad_token_id=-100,
-            padding="max_length",
-            max_length=self.model_args.max_seq_length,
+            padding=True if dynamic_padding else "max_length",
+            max_length=None if dynamic_padding else self.model_args.max_seq_length,
             pad_to_multiple_of=8 if self.training_args.fp16 else None,
         )
 

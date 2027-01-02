@@ -10,6 +10,7 @@ from sentence_transformers import SentenceTransformer
 from vec2text.models.config import InversionConfig
 from vec2text.models.model_utils import (
     FREEZE_STRATEGIES,
+    apply_sentence_head,
     disable_dropout,
     embedder_text_prefix,
     freeze_params,
@@ -228,6 +229,10 @@ class InversionModel(transformers.PreTrainedModel):
                 ]
             else:
                 raise ValueError(f"unknown embedder_pooling {pooling}")
+
+        # Apply the sentence-transformers head (Dense -> LayerNorm -> Normalize)
+        # that AutoModel silently dropped when the embedder was loaded.
+        embeddings = apply_sentence_head(self.embedder, embeddings)
 
         if getattr(self, "embedder_normalize", False):
             embeddings = torch.nn.functional.normalize(embeddings, p=2, dim=-1)

@@ -1272,7 +1272,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr-scheduler-type", default="constant_with_warmup")
     p.add_argument("--warmup-steps", type=int, default=10000)
     p.add_argument("--eval-steps", type=int, default=20000)
-    p.add_argument("--save-steps", type=int, default=2000)
+    p.add_argument(
+        "--save-steps",
+        type=int,
+        default=10000,
+        help="Checkpoint interval before the 32/batch_size scaling; must divide eval-steps",
+    )
     p.add_argument("--logging-steps", type=int, default=400)
     p.add_argument("--max-eval-samples", type=int, default=500)
     p.add_argument("--seed", type=int, default=2024)

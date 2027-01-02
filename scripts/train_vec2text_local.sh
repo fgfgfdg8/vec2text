@@ -69,7 +69,12 @@ LEARNING_RATE="${LEARNING_RATE:-0.001}"
 LR_SCHEDULER_TYPE="${LR_SCHEDULER_TYPE:-constant_with_warmup}"
 WARMUP_STEPS="${WARMUP_STEPS:-10000}"
 EVAL_STEPS="${EVAL_STEPS:-20000}"
-SAVE_STEPS="${SAVE_STEPS:-2000}"
+# Effective value is scaled by 32/batch_size in run_args.py (20000/10000 ->
+# 5000/2500 steps at batch size 128). Saving writes ~3.1 GB (model + optimizer)
+# to the slow 9p/drvfs mount (~20 s per save); at 500 steps that was ~17% of
+# wall clock, at 2500 steps it is ~3%. save_steps must divide eval_steps
+# because load_best_model_at_end=True.
+SAVE_STEPS="${SAVE_STEPS:-10000}"
 LOGGING_STEPS="${LOGGING_STEPS:-400}"
 MAX_EVAL_SAMPLES="${MAX_EVAL_SAMPLES:-500}"
 SAVE_TOTAL_LIMIT="${SAVE_TOTAL_LIMIT:-2}"
@@ -78,6 +83,7 @@ USE_LESS_DATA="${USE_LESS_DATA:--1}"
 EMBEDDER_NO_GRAD="${EMBEDDER_NO_GRAD:-1}"
 USE_FROZEN_EMBEDDINGS_AS_INPUT="${USE_FROZEN_EMBEDDINGS_AS_INPUT:-1}"
 EMBEDDER_POOLING="${EMBEDDER_POOLING:-auto}"
+DYNAMIC_PADDING="${DYNAMIC_PADDING:-1}"
 EMBEDDER_NORMALIZE="${EMBEDDER_NORMALIZE:-0}"
 EMBEDDER_PREFIX="${EMBEDDER_PREFIX:-}"
 # Mixed precision: BF16 by default (matches the original vec2text recipe).
@@ -200,6 +206,7 @@ while [[ $# -gt 0 ]]; do
         --embedder_no_grad|--embedder-no-grad) EMBEDDER_NO_GRAD="${2:?Missing value}"; shift 2 ;;
         --use_frozen_embeddings_as_input|--use-frozen-embeddings-as-input) USE_FROZEN_EMBEDDINGS_AS_INPUT="${2:?Missing value}"; shift 2 ;;
         --embedder_pooling|--embedder-pooling) EMBEDDER_POOLING="${2:?Missing value}"; shift 2 ;;
+        --dynamic_padding|--dynamic-padding) DYNAMIC_PADDING="${2:?Missing value}"; shift 2 ;;
         --embedder_normalize|--embedder-normalize) EMBEDDER_NORMALIZE="${2:?Missing value}"; shift 2 ;;
         --embedder_prefix|--embedder-prefix) EMBEDDER_PREFIX="${2:?Missing value}"; shift 2 ;;
         --bf16) BF16=1; FP16=0; shift 1 ;;
@@ -414,6 +421,7 @@ ARGS=(
     --embedder_model_name "$EMBEDDER_MODEL_DIR"
     --embedder_pooling "$EMBEDDER_POOLING"
     --embedder_normalize "$EMBEDDER_NORMALIZE"
+    --dynamic_padding "$DYNAMIC_PADDING"
     --dataset_name "$DATASET_NAME"
     --max_seq_length "$MAX_SEQ_LENGTH"
     --num_repeat_tokens "$NUM_REPEAT_TOKENS"
