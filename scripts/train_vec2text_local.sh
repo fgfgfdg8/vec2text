@@ -246,6 +246,13 @@ declare -A EMBEDDER_HUB_IDS=(
     [bge-m3]="BAAI/bge-m3"
     [simlm]="intfloat/simlm-base-msmarco"
     [simlm-msmarco]="intfloat/simlm-base-msmarco-finetuned"
+    # GTR is a T5 encoder with mean pooling + 2_Dense + L2 normalisation; loaded as
+    # T5EncoderModel (see vec2text/models/model_utils.py) and resolved from the local
+    # weights directory (sibling UCP repo) when present.
+    [gtr-base]="sentence-transformers/gtr-t5-base"
+    [gtr_base]="sentence-transformers/gtr-t5-base"
+    [gtr-large]="sentence-transformers/gtr-t5-large"
+    [gtr_large]="sentence-transformers/gtr-t5-large"
 )
 
 declare -A DECODER_HUB_IDS=(

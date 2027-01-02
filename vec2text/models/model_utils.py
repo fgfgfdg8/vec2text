@@ -565,6 +565,12 @@ def load_embedder_and_tokenizer(name: str, torch_dtype: str, **kwargs):
             model = transformers.DPRContextEncoder.from_pretrained(
                 resolved_name, **model_kwargs
             )
+        elif (getattr(config, "model_type", "") or "").lower() in {"t5", "mt5"}:
+            # GTR-style embedders are T5 *encoders*; AutoModel would build a
+            # T5Model (encoder+decoder) whose forward needs decoder_input_ids.
+            model = transformers.T5EncoderModel.from_pretrained(
+                resolved_name, **model_kwargs
+            )
         else:
             model = transformers.AutoModel.from_pretrained(
                 resolved_name, **model_kwargs
